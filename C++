@@ -1,0 +1,268 @@
+-- ══════════════════════════════════════════════════════════════
+--  WIDE UP — Combined (Client-side + Executor, single file)
+--  Deteksi otomatis: kalau executor API tersedia → mode executor
+--  Kalau tidak → mode client-side normal
+-- ══════════════════════════════════════════════════════════════
+
+-- ── Deteksi executor ─────────────────────────────────────────
+local IS_EXECUTOR =
+    (type(getgenv) == "function") or
+    (sethiddenproperty ~= nil) or
+    (firetouchinterest ~= nil) or
+    (getconnections ~= nil)
+
+-- ── Persist state (executor only) ────────────────────────────
+if getgenv and getgenv().WideUp then
+    pcall(function() getgenv().WideUp.Stop() end)
+end
+
+local WideUp = { Conns = {}, Cooldowns = {}, Enabled = false, LastScan = 0 }
+if getgenv then getgenv().WideUp = WideUp end
+
+local function addConn(c) table.insert(WideUp.Conns, c); return c end
+local function clearConns()
+    for _, c in ipairs(WideUp.Conns) do pcall(function() c:Disconnect() end) end
+    table.clear(WideUp.Conns)
+end
+WideUp.Stop = function() WideUp.Enabled = false; clearConns() end
+
+-- ── Services ─────────────────────────────────────────────────
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+local plr = Players.LocalPlayer
+
+-- ── Konfigurasi (auto-adjust per mode) ───────────────────────
+local CONFIG = {
+    Radius         = IS_EXECUTOR and 25   or 18,
+    MaxPushSpeed   = IS_EXECUTOR and 150  or 80,
+    MaxImpulse     = IS_EXECUTOR and 25000 or 6000,
+    Cooldown       = IS_EXECUTOR and 0.05 or 0.12,
+    ScanInterval   = IS_EXECUTOR and 0.03 or 0.05,
+    ForceReplicate = IS_EXECUTOR,
+    ForceUnanchor  = IS_EXECUTOR,
+    HookAntiCheat  = IS_EXECUTOR,
+}
+
+-- ── Player controller ────────────────────────────────────────
+local function GetCharacter() return plr.Character end
+local function GetRootPart()
+    local c = plr.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function BuildOverlapParams()
+    local p = OverlapParams.new()
+    p.FilterType = Enum.RaycastFilterType.Exclude
+    local c = plr.Character
+    p.FilterDescendantsInstances = c and { c } or {}
+    return p
+end
+
+-- ── Object scanner ───────────────────────────────────────────
+local function GetPartBoundsInRadius(pos, r, params)
+    return Workspace:GetPartBoundsInRadius(pos, r, params)
+end
+local function FilterAnchored(parts)
+    local o = {}
+    for _, p in ipairs(parts) do
+        if p:IsA("BasePart") and not p.Anchored then table.insert(o, p) end
+    end
+    return o
+end
+local function FilterCharacter(parts, char)
+    local o = {}
+    for _, p in ipairs(parts) do
+        if not char or not p:IsDescendantOf(char) then table.insert(o, p) end
+    end
+    return o
+end
+local function IdentifyAssembly(parts)
+    local seen, roots = {}, {}
+    for _, p in ipairs(parts) do
+        local r = p.AssemblyRootPart or p
+        if not seen[r] then seen[r] = true; table.insert(roots, r) end
+    end
+    return roots
+end
+local function ExcludePlayerAssembly(roots, char)
+    local o = {}
+    for _, r in ipairs(roots) do
+        if not char or not r:IsDescendantOf(char) then table.insert(o, r) end
+    end
+    return o
+end
+
+-- ── Motion (Rumus A & C) ─────────────────────────────────────
+local function CalculateDirection(pp, op)
+    local d = op - pp
+    return d.Magnitude < 1e-4 and Vector3.zero or d.Unit
+end
+local function CalculateIncomingSpeed(v, d) return math.max(0, -v:Dot(d)) end
+
+-- ── Distance (Rumus B) ───────────────────────────────────────
+local function CalculateDistance(a, b) return (a - b).Magnitude end
+local function CalculateIntensity(d, r)
+    local raw = math.clamp(1 - d / r, 0, 1)
+    return raw * raw
+end
+
+-- ── Repulsion (Rumus D + cooldown per assembly) ──────────────
+local function CalculateImpulse(mass, dv) return mass * dv end
+local function CanApply(root, cd)
+    local now, last = os.clock(), WideUp.Cooldowns[root]
+    if last and (now - last) < cd then return false end
+    WideUp.Cooldowns[root] = now
+    return true
+end
+local function CleanupCooldowns()
+    for k in pairs(WideUp.Cooldowns) do
+        if not k or not k.Parent then WideUp.Cooldowns[k] = nil end
+    end
+end
+
+-- ── Executor hooks (pcall-guarded, aman di client biasa) ─────
+local function ForceSetVelocity(part, vel)
+    pcall(function() part.AssemblyLinearVelocity = vel end)
+    if sethiddenproperty then
+        pcall(function() sethiddenproperty(part, "AssemblyLinearVelocity", vel) end)
+    end
+end
+local function ForceUnanchor(part)
+    if not part.Anchored then return end
+    if sethiddenproperty then
+        pcall(function() sethiddenproperty(part, "Anchored", false) end)
+    end
+    pcall(function() part.Anchored = false end)
+end
+local function ForceTouch(part)
+    if not firetouchinterest then return end
+    local root = GetRootPart(); if not root then return end
+    pcall(function()
+        firetouchinterest(root, part, 0)
+        task.wait()
+        firetouchinterest(root, part, 1)
+    end)
+end
+local function NeutralizeAntiRepulsion()
+    if not getconnections then return end
+    local function kill(signal)
+        local ok, list = pcall(getconnections, signal)
+        if not ok then return end
+        for _, c in ipairs(list) do
+            pcall(function()
+                local s = tostring(c.Function or ""):lower()
+                if s:find("velocity") or s:find("impulse") then c:Disconnect() end
+            end)
+        end
+    end
+    pcall(kill, RunService.Heartbeat)
+    pcall(kill, RunService.Stepped)
+end
+
+-- ── Cycle ────────────────────────────────────────────────────
+local function RunCycle()
+    local char = GetCharacter()
+    local root = GetRootPart()
+    if not char or not root then return end
+
+    local pp = root.Position
+    local parts = GetPartBoundsInRadius(pp, CONFIG.Radius, BuildOverlapParams())
+    parts = FilterCharacter(FilterAnchored(parts), char)
+    local assemblies = ExcludePlayerAssembly(IdentifyAssembly(parts), char)
+
+    for _, ar in ipairs(assemblies) do
+        if ar ~= root then
+            local op, ov = ar.Position, ar.AssemblyLinearVelocity
+            local dir = CalculateDirection(pp, op)
+            if dir.Magnitude > 0 then
+                local dist  = CalculateDistance(pp, op)
+                local inten = CalculateIntensity(dist, CONFIG.Radius)
+                local inc   = CalculateIncomingSpeed(ov, dir)
+                local near  = dist < CONFIG.Radius * 0.5
+
+                if (inc > 0 or near) and CanApply(ar, CONFIG.Cooldown) then
+                    if ar.Anchored and CONFIG.ForceUnanchor then ForceUnanchor(ar) end
+
+                    local currRad = ov:Dot(dir)
+                    local dv = (inten * CONFIG.MaxPushSpeed) - currRad
+                    if dv > 0 then
+                        local imp = math.min(CalculateImpulse(ar.AssemblyMass, dv), CONFIG.MaxImpulse)
+                        if CONFIG.ForceReplicate then
+                            ForceSetVelocity(ar, dir * (inten * CONFIG.MaxPushSpeed) + Vector3.new(0, ov.Y, 0))
+                            ForceTouch(ar)
+                        end
+                        pcall(function() ar:ApplyImpulse(dir * imp) end)
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ── Main loop ────────────────────────────────────────────────
+addConn(RunService.Heartbeat:Connect(function()
+    if not WideUp.Enabled then return end
+    local now = os.clock()
+    if now - WideUp.LastScan < CONFIG.ScanInterval then return end
+    WideUp.LastScan = now
+    RunCycle()
+end))
+
+task.spawn(function()
+    while true do task.wait(5); CleanupCooldowns() end
+end)
+
+-- ── GUI (tunggal) ────────────────────────────────────────────
+local playerGui = plr:WaitForChild("PlayerGui")
+if playerGui:FindFirstChild("WideUpGUI") then playerGui.WideUpGUI:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "WideUpGUI"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(240, 72)
+frame.Position = UDim2.new(0.5, -120, 0, 20)
+frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+frame.BorderSizePixel = 0
+frame.Parent = sg
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+local stroke = Instance.new("UIStroke", frame)
+stroke.Color = Color3.fromRGB(255, 100, 100)
+stroke.Thickness = 2
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(1, 0, 0, 48)
+btn.BackgroundTransparency = 1
+btn.Text = "WIDE UP : OFF"
+btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.Parent = frame
+
+local mode = Instance.new("TextLabel")
+mode.Size = UDim2.new(1, -16, 0, 20)
+mode.Position = UDim2.fromOffset(8, 50)
+mode.BackgroundTransparency = 1
+mode.Text = IS_EXECUTOR and "mode: executor (force-replicate)" or "mode: client (local physics)"
+mode.TextColor3 = Color3.fromRGB(140, 140, 140)
+mode.Font = Enum.Font.Gotham
+mode.TextSize = 11
+mode.TextXAlignment = Enum.TextXAlignment.Left
+mode.Parent = frame
+
+btn.MouseButton1Click:Connect(function()
+    WideUp.Enabled = not WideUp.Enabled
+    if WideUp.Enabled then
+        btn.Text = "WIDE UP : ON"
+        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
+        stroke.Color = Color3.fromRGB(0, 220, 120)
+        if CONFIG.HookAntiCheat then NeutralizeAntiRepulsion() end
+    else
+        btn.Text = "WIDE UP : OFF"
+        btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+        stroke.Color = Color3.fromRGB(255, 100, 100)
+    end
+end)
