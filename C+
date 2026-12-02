@@ -1,0 +1,357 @@
+-- ══════════════════════════════════════════════════════════════
+--  WIDE UP — Executor Code / Exploit Version
+--  For: Test My Executor
+--  Paste ke executor, tekan tombol Wide Up
+-- ══════════════════════════════════════════════════════════════
+
+-- ══════════════════════════════════════════════════════════════
+--  STATE (getgenv untuk persistensi antar-execute)
+-- ══════════════════════════════════════════════════════════════
+if getgenv().WideUp then
+    pcall(function() getgenv().WideUp.Stop() end)
+end
+
+local WideUp    = {}
+local conns     = {}
+local cooldowns = {}
+local enabled   = false
+local lastScan  = 0
+
+getgenv().WideUp = WideUp
+
+local function addConn(c) conns[#conns + 1] = c; return c end
+local function clearConns()
+    for _, c in ipairs(conns) do pcall(function() c:Disconnect() end) end
+    table.clear(conns)
+end
+
+WideUp.Stop = function()
+    enabled = false
+    clearConns()
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  SERVICES
+-- ══════════════════════════════════════════════════════════════
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+
+local plr = Players.LocalPlayer
+
+-- ══════════════════════════════════════════════════════════════
+--  KONFIG (lebih agresif dari versi client-side)
+-- ══════════════════════════════════════════════════════════════
+local CONFIG = {
+    Radius         = 25,
+    MaxPushSpeed   = 150,
+    MaxImpulse     = 25000,
+    Cooldown       = 0.05,
+    ScanInterval   = 0.03,
+    ForceReplicate = true,
+    ForceUnanchor  = true,
+    HookAntiCheat  = true,
+}
+
+-- ══════════════════════════════════════════════════════════════
+--  PLAYER CONTROLLER
+-- ══════════════════════════════════════════════════════════════
+local function GetCharacter() return plr.Character end
+local function GetRootPart()
+    local c = plr.Character
+    return c and c:FindFirstChild("HumanoidRootPart")
+end
+local function BuildOverlapParams()
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local c = plr.Character
+    params.FilterDescendantsInstances = c and { c } or {}
+    return params
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  EXPLOIT HOOKS — hanya jalan di executor
+-- ══════════════════════════════════════════════════════════════
+
+-- 1. Force-write velocity (bypass client physics check)
+local function ForceSetVelocity(part, velocity)
+    if not CONFIG.ForceReplicate then
+        pcall(function() part.AssemblyLinearVelocity = velocity end)
+        return
+    end
+    local ok = pcall(function() part.AssemblyLinearVelocity = velocity end)
+    if not ok then
+        pcall(function() sethiddenproperty(part, "AssemblyLinearVelocity", velocity) end)
+        pcall(function() rawset(part, "AssemblyLinearVelocity", velocity) end)
+    end
+end
+
+-- 2. Force-unanchor (kalau part anchored)
+local function ForceUnanchor(part)
+    if not CONFIG.ForceUnanchor then return end
+    if not part.Anchored then return end
+    pcall(function() sethiddenproperty(part, "Anchored", false) end)
+    pcall(function() part.Anchored = false end)
+end
+
+-- 3. Matikan connection client-side anti-repulsion
+local function NeutralizeAntiRepulsion()
+    local function kill(signal)
+        local ok, list = pcall(getconnections, signal)
+        if not ok then return end
+        for _, c in ipairs(list) do
+            pcall(function()
+                local src = tostring(c.Function or "")
+                local low = src:lower()
+                if low:find("velocity") or low:find("impulse") or low:find("antirepuls") then
+                    c:Disconnect()
+                end
+            end)
+        end
+    end
+    pcall(kill, RunService.Heartbeat)
+    pcall(kill, RunService.Stepped)
+end
+
+-- 4. firetouchinterest — paksa server tahu ada kontak fisik
+local function ForceTouch(part)
+    local root = GetRootPart()
+    if not root then return end
+    pcall(function()
+        firetouchinterest(root, part, 0)
+        task.wait()
+        firetouchinterest(root, part, 1)
+    end)
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  OBJECT SCANNER
+-- ══════════════════════════════════════════════════════════════
+local function GetPartBoundsInRadius(pos, radius, params)
+    return Workspace:GetPartBoundsInRadius(pos, radius, params)
+end
+
+local function FilterAnchored(parts)
+    local out = {}
+    for _, p in ipairs(parts) do
+        if p:IsA("BasePart") and not p.Anchored then out[#out+1] = p end
+    end
+    return out
+end
+
+local function FilterCharacter(parts, character)
+    local out = {}
+    for _, p in ipairs(parts) do
+        if not character or not p:IsDescendantOf(character) then out[#out+1] = p end
+    end
+    return out
+end
+
+local function IdentifyAssembly(parts)
+    local seen, roots = {}, {}
+    for _, p in ipairs(parts) do
+        local root = p.AssemblyRootPart or p
+        if not seen[root] then
+            seen[root] = true
+            roots[#roots+1] = root
+        end
+    end
+    return roots
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  MOTION ANALYZER (Rumus A & C)
+-- ══════════════════════════════════════════════════════════════
+local function CalculateDirection(playerPos, objectPos)
+    local delta = objectPos - playerPos
+    if delta.Magnitude < 1e-4 then return Vector3.zero end
+    return delta.Unit
+end
+
+local function CalculateIncomingSpeed(velocity, direction)
+    return math.max(0, -velocity:Dot(direction))
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  DISTANCE CONTROLLER (Rumus B)
+-- ══════════════════════════════════════════════════════════════
+local function CalculateDistance(a, b) return (a - b).Magnitude end
+local function CalculateIntensity(d, r)
+    local raw = math.clamp(1 - d / r, 0, 1)
+    return raw * raw
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  REPULSION CONTROLLER (Rumus D + cooldown per assembly)
+-- ══════════════════════════════════════════════════════════════
+local function CalculateImpulse(mass, deltaV) return mass * deltaV end
+
+local function CanApply(assemblyRoot, cooldown)
+    local now  = os.clock()
+    local last = cooldowns[assemblyRoot]
+    if last and (now - last) < cooldown then return false end
+    cooldowns[assemblyRoot] = now
+    return true
+end
+
+local function CleanupCooldowns()
+    for root in pairs(cooldowns) do
+        if not root or not root.Parent then cooldowns[root] = nil end
+    end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  STABILITY CONTROLLER
+-- ══════════════════════════════════════════════════════════════
+local function ExcludePlayerAssembly(roots, character)
+    local out = {}
+    for _, root in ipairs(roots) do
+        if not character or not root:IsDescendantOf(character) then out[#out+1] = root end
+    end
+    return out
+end
+
+local function PreventSelfTargeting(root, playerRoot)
+    return root ~= playerRoot
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  CYCLE
+-- ══════════════════════════════════════════════════════════════
+local function RunCycle()
+    local char = GetCharacter()
+    local root = GetRootPart()
+    if not char or not root then return end
+
+    local playerPos = root.Position
+    local params    = BuildOverlapParams()
+
+    local parts = GetPartBoundsInRadius(playerPos, CONFIG.Radius, params)
+    parts = FilterAnchored(parts)
+    parts = FilterCharacter(parts, char)
+
+    local assemblies = IdentifyAssembly(parts)
+    assemblies = ExcludePlayerAssembly(assemblies, char)
+
+    for _, assemblyRoot in ipairs(assemblies) do
+        if PreventSelfTargeting(assemblyRoot, root) then
+            local objPos = assemblyRoot.Position
+            local objVel = assemblyRoot.AssemblyLinearVelocity
+
+            local dir = CalculateDirection(playerPos, objPos)
+            if dir.Magnitude > 0 then
+                local dist      = CalculateDistance(playerPos, objPos)
+                local intensity = CalculateIntensity(dist, CONFIG.Radius)
+                local incoming  = CalculateIncomingSpeed(objVel, dir)
+
+                local shouldPush = (incoming > 0) or (dist < CONFIG.Radius * 0.5)
+
+                if shouldPush and CanApply(assemblyRoot, CONFIG.Cooldown) then
+                    if assemblyRoot.Anchored then
+                        ForceUnanchor(assemblyRoot)
+                    end
+
+                    local currentRadial = objVel:Dot(dir)
+                    local deltaV = (intensity * CONFIG.MaxPushSpeed) - currentRadial
+
+                    if deltaV > 0 then
+                        local mass    = assemblyRoot.AssemblyMass
+                        local impulse = math.min(CalculateImpulse(mass, deltaV), CONFIG.MaxImpulse)
+
+                        -- 1. Force velocity via executor
+                        local forceVel = dir * (intensity * CONFIG.MaxPushSpeed)
+                        ForceSetVelocity(assemblyRoot, forceVel + Vector3.new(0, objVel.Y, 0))
+
+                        -- 2. Apply impulse normal
+                        pcall(function() assemblyRoot:ApplyImpulse(dir * impulse) end)
+
+                        -- 3. Fire touch (paksa server lihat kontak)
+                        if CONFIG.ForceReplicate then
+                            ForceTouch(assemblyRoot)
+                        end
+                    end
+                end
+            end
+        end
+    end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  LOOP UTAMA
+-- ══════════════════════════════════════════════════════════════
+addConn(RunService.Heartbeat:Connect(function()
+    if not enabled then return end
+    local now = os.clock()
+    if now - lastScan < CONFIG.ScanInterval then return end
+    lastScan = now
+    RunCycle()
+end))
+
+task.spawn(function()
+    while true do
+        task.wait(5)
+        CleanupCooldowns()
+    end
+end)
+
+-- ══════════════════════════════════════════════════════════════
+--  GUI
+-- ══════════════════════════════════════════════════════════════
+local playerGui = plr:WaitForChild("PlayerGui")
+
+if playerGui:FindFirstChild("WideUpGUI_Exploit") then
+    playerGui.WideUpGUI_Exploit:Destroy()
+end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "WideUpGUI_Exploit"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(230, 82)
+frame.Position = UDim2.new(0.5, -115, 0, 20)
+frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+frame.BorderSizePixel = 0
+frame.Parent = sg
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+local stroke = Instance.new("UIStroke", frame)
+stroke.Color = Color3.fromRGB(255, 100, 100)
+stroke.Thickness = 2
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(1, 0, 0, 52)
+btn.BackgroundTransparency = 1
+btn.Text = "WIDE UP [EXPLOIT] : OFF"
+btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 15
+btn.Parent = frame
+
+local label = Instance.new("TextLabel")
+label.Size = UDim2.new(1, -16, 0, 24)
+label.Position = UDim2.fromOffset(8, 54)
+label.BackgroundTransparency = 1
+label.Text = "executor code • server-side force"
+label.TextColor3 = Color3.fromRGB(140, 140, 140)
+label.Font = Enum.Font.Gotham
+label.TextSize = 11
+label.TextXAlignment = Enum.TextXAlignment.Left
+label.Parent = frame
+
+btn.MouseButton1Click:Connect(function()
+    enabled = not enabled
+    if enabled then
+        btn.Text = "WIDE UP [EXPLOIT] : ON"
+        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
+        stroke.Color   = Color3.fromRGB(0, 220, 120)
+        if CONFIG.HookAntiCheat then
+            NeutralizeAntiRepulsion()
+        end
+    else
+        btn.Text = "WIDE UP [EXPLOIT] : OFF"
+        btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+        stroke.Color   = Color3.fromRGB(255, 100, 100)
+    end
+end)
