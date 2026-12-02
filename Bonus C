@@ -1,0 +1,265 @@
+-- ══════════════════════════════════════════════════════════════
+--  WIDE UP V3.1 — Consolidated + Strict Assembly Validation
+-- ══════════════════════════════════════════════════════════════
+
+if getgenv and getgenv().WideUpV3 then
+    pcall(function() getgenv().WideUpV3.Stop() end)
+end
+
+local WideUp = { Enabled = false, LastScan = 0, Cooldowns = {}, Conns = {} }
+if getgenv then getgenv().WideUpV3 = WideUp end
+
+local function addConn(c) table.insert(WideUp.Conns, c); return c end
+local function clearConns()
+    for _, c in ipairs(WideUp.Conns) do pcall(function() c:Disconnect() end) end
+    table.clear(WideUp.Conns)
+end
+WideUp.Stop = function() WideUp.Enabled = false; clearConns() end
+
+local Players    = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Workspace  = game:GetService("Workspace")
+local plr = Players.LocalPlayer
+
+local CONFIG = {
+    Radius        = 20,
+    MaxPushSpeed  = 100,
+    MaxImpulse    = 8000,
+    Cooldown      = 0.10,
+    ScanInterval  = 0.05,
+    MassEpsilon   = 1e-4,
+}
+
+-- ══════════════════════════════════════════════════════════════
+--  HELPERS
+-- ══════════════════════════════════════════════════════════════
+local function IsFinite(n)
+    if type(n) ~= "number" then return false end
+    if n ~= n then return false end
+    if n == math.huge or n == -math.huge then return false end
+    return true
+end
+
+local function IsCharacterPart(part)
+    local model = part:FindFirstAncestorOfClass("Model")
+    return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  1. OBJECT SCANNER
+-- ══════════════════════════════════════════════════════════════
+local function Scan(pos, radius, params)
+    return Workspace:GetPartBoundsInRadius(pos, radius, params)
+end
+
+local function DedupeAssemblies(parts)
+    local seen, roots = {}, {}
+    for _, p in ipairs(parts) do
+        local root = p.AssemblyRootPart or p
+        if not seen[root] then
+            seen[root] = true
+            table.insert(roots, root)
+        end
+    end
+    return roots
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  2. OBJECT VALIDATOR (urutan sesuai spesifikasi)
+-- ══════════════════════════════════════════════════════════════
+local function ValidateAssembly(assembly)
+    -- 1. root exists
+    if not assembly then return false end
+    if not assembly:IsA("BasePart") then return false end
+
+    -- 2. di Workspace
+    if not assembly.Parent then return false end
+    if not assembly:IsDescendantOf(Workspace) then return false end
+
+    -- 3. Anchored (root, bukan part yang dipindai)
+    if assembly.Anchored then return false end
+
+    -- tambahan: bukan karakter pemain / NPC
+    if IsCharacterPart(assembly) then return false end
+
+    -- 4. baca massa
+    local mass = assembly.AssemblyMass
+
+    -- 5. finite (menolak NaN, +inf, -inf)
+    if not IsFinite(mass) then return false end
+
+    -- 6. > epsilon
+    if mass <= CONFIG.MassEpsilon then return false end
+
+    -- 7. lolos
+    return true
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  3. MOTION ANALYZER
+-- ══════════════════════════════════════════════════════════════
+local function GetDirection(fromPos, toPos)
+    local d = toPos - fromPos
+    if d.Magnitude < 1e-4 then return Vector3.zero end
+    return d.Unit
+end
+
+local function GetRadialVelocity(velocity, direction)
+    return velocity:Dot(direction)
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  4. DISTANCE CONTROLLER
+-- ══════════════════════════════════════════════════════════════
+local function GetIntensity(dist, radius)
+    local raw = math.clamp(1 - dist / radius, 0, 1)
+    return raw * raw
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  5. REPULSION CONTROLLER (hanya ApplyImpulse)
+-- ══════════════════════════════════════════════════════════════
+local function ApplyRepulsion(part, direction, intensity)
+    local velocity = part.AssemblyLinearVelocity
+    local radial   = GetRadialVelocity(velocity, direction)
+
+    if radial > 0 then return false end
+
+    local vTarget = intensity * CONFIG.MaxPushSpeed
+    local deltaV  = math.max(0, vTarget - radial)
+    if deltaV <= 0 then return false end
+
+    local mass    = part.AssemblyMass
+    if not IsFinite(mass) then return false end     -- guard ganda sebelum J = m·ΔV
+    local impulse = mass * deltaV
+    if impulse > CONFIG.MaxImpulse then impulse = CONFIG.MaxImpulse end
+    if not IsFinite(impulse) or impulse <= 0 then return false end
+
+    pcall(function() part:ApplyImpulse(direction * impulse) end)
+    return true
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  6. STABILITY & COOLDOWN MANAGER
+-- ══════════════════════════════════════════════════════════════
+local function CanProcess(root)
+    local now  = os.clock()
+    local last = WideUp.Cooldowns[root]
+    if last and (now - last) < CONFIG.Cooldown then return false end
+    WideUp.Cooldowns[root] = now
+    return true
+end
+
+local function CleanupCooldowns()
+    for k in pairs(WideUp.Cooldowns) do
+        if not k or not k.Parent then WideUp.Cooldowns[k] = nil end
+    end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  CYCLE
+-- ══════════════════════════════════════════════════════════════
+local function RunCycle()
+    local char = plr.Character
+    if not char then return end
+    local root = char:FindFirstChild("HumanoidRootPart")
+    if not root or not root.Parent then return end
+
+    local pos = root.Position
+    local params = OverlapParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    params.FilterDescendantsInstances = { char }
+
+    local parts      = Scan(pos, CONFIG.Radius, params)
+    local assemblies = DedupeAssemblies(parts)
+
+    for _, assembly in ipairs(assemblies) do
+        if assembly ~= root
+            and ValidateAssembly(assembly)
+            and CanProcess(assembly)
+        then
+            local objPos = assembly.Position
+            local dir    = GetDirection(pos, objPos)
+            if dir.Magnitude > 0 then
+                local dist      = (objPos - pos).Magnitude
+                local intensity = GetIntensity(dist, CONFIG.Radius)
+                ApplyRepulsion(assembly, dir, intensity)
+            end
+        end
+    end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  MAIN LOOP
+-- ══════════════════════════════════════════════════════════════
+addConn(RunService.Heartbeat:Connect(function()
+    if not WideUp.Enabled then return end
+    local now = os.clock()
+    if now - WideUp.LastScan < CONFIG.ScanInterval then return end
+    WideUp.LastScan = now
+    RunCycle()
+end))
+
+task.spawn(function()
+    while true do task.wait(5); CleanupCooldowns() end
+end)
+
+-- ══════════════════════════════════════════════════════════════
+--  GUI CONTROLLER
+-- ══════════════════════════════════════════════════════════════
+local playerGui = plr:WaitForChild("PlayerGui")
+if playerGui:FindFirstChild("WideUpV3GUI") then playerGui.WideUpV3GUI:Destroy() end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "WideUpV3GUI"
+sg.ResetOnSpawn = false
+sg.Parent = playerGui
+
+local frame = Instance.new("Frame")
+frame.Size = UDim2.fromOffset(250, 94)
+frame.Position = UDim2.new(0.5, -125, 0, 20)
+frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+frame.BorderSizePixel = 0
+frame.Parent = sg
+Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+
+local stroke = Instance.new("UIStroke", frame)
+stroke.Color = Color3.fromRGB(255, 100, 100)
+stroke.Thickness = 2
+
+local btn = Instance.new("TextButton")
+btn.Size = UDim2.new(1, 0, 0, 48)
+btn.BackgroundTransparency = 1
+btn.Text = "WIDE UP V3.1 : OFF"
+btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+btn.Font = Enum.Font.GothamBold
+btn.TextSize = 16
+btn.Parent = frame
+
+local info = Instance.new("TextLabel")
+info.Size = UDim2.new(1, -16, 0, 40)
+info.Position = UDim2.fromOffset(8, 50)
+info.BackgroundTransparency = 1
+info.TextColor3 = Color3.fromRGB(140, 140, 140)
+info.Font = Enum.Font.Gotham
+info.TextSize = 11
+info.TextXAlignment = Enum.TextXAlignment.Left
+info.TextYAlignment = Enum.TextYAlignment.Top
+info.Text = string.format(
+    "R=%d  Vmax=%d  cd=%.2fs\nstrict mass validation",
+    CONFIG.Radius, CONFIG.MaxPushSpeed, CONFIG.Cooldown
+)
+info.Parent = frame
+
+btn.MouseButton1Click:Connect(function()
+    WideUp.Enabled = not WideUp.Enabled
+    if WideUp.Enabled then
+        btn.Text = "WIDE UP V3.1 : ON"
+        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
+        stroke.Color   = Color3.fromRGB(0, 220, 120)
+    else
+        btn.Text = "WIDE UP V3.1 : OFF"
+        btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+        stroke.Color   = Color3.fromRGB(255, 100, 100)
+    end
+end)
