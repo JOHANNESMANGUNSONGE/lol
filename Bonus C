@@ -1,37 +1,53 @@
 -- ══════════════════════════════════════════════════════════════
---  WIDE UP V3.1 — Consolidated + Strict Assembly Validation
+--  WIDE UP BONUS — Remake dari V3.1
+--  V3.1: ApplyImpulse + cooldown (impuls sesaat)
+--  Remake: VectorForce persisten + Distance Analyzer + Split Anchored
+--  Bukan V4/V5. Struktur modul V3.1 dipertahankan.
 -- ══════════════════════════════════════════════════════════════
 
-if getgenv and getgenv().WideUpV3 then
-    pcall(function() getgenv().WideUpV3.Stop() end)
+if getgenv and getgenv().WideUpBonus then
+    pcall(function() getgenv().WideUpBonus.Stop() end)
 end
 
-local WideUp = { Enabled = false, LastScan = 0, Cooldowns = {}, Conns = {} }
-if getgenv then getgenv().WideUpV3 = WideUp end
+local WU = { Enabled = false, Cache = {}, States = {}, Conns = {} }
+if getgenv then getgenv().WideUpBonus = WU end
 
-local function addConn(c) table.insert(WideUp.Conns, c); return c end
+local function addConn(c) table.insert(WU.Conns, c); return c end
 local function clearConns()
-    for _, c in ipairs(WideUp.Conns) do pcall(function() c:Disconnect() end) end
-    table.clear(WideUp.Conns)
+    for _, c in ipairs(WU.Conns) do pcall(function() c:Disconnect() end) end
+    table.clear(WU.Conns)
 end
-WideUp.Stop = function() WideUp.Enabled = false; clearConns() end
 
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Workspace  = game:GetService("Workspace")
 local plr = Players.LocalPlayer
 
+-- ══════════════════════════════════════════════════════════════
+--  CONFIG — dipisah per fungsi (V3.1 masih flat)
+-- ══════════════════════════════════════════════════════════════
 local CONFIG = {
-    Radius        = 20,
-    MaxPushSpeed  = 100,
-    MaxImpulse    = 8000,
-    Cooldown      = 0.10,
-    ScanInterval  = 0.05,
-    MassEpsilon   = 1e-4,
+    -- Deteksi
+    ShieldRadius       = 20,          -- V3.1: Radius
+    -- Jarak aman
+    SafeDistance       = 6,
+    -- Fisika
+    TargetAcceleration = 400,
+    MaxForce           = 8e4,
+    MaxAwaySpeed       = 60,
+    -- Batas
+    MaxObjectCount     = 80,
+    AssemblyMassLimit  = 200,
+    MassEpsilon        = 1e-4,
+    OutOfRangeFactor   = 1.2,
+    -- Kebijakan
+    AnchoredPolicy     = "Skip",      -- client-side: skip
+    CollisionPolicy    = "Preserve",  -- default normal
+    RestoreOnDisable   = true,
 }
 
 -- ══════════════════════════════════════════════════════════════
---  HELPERS
+--  HELPERS  (sama seperti V3.1, ditambah limit)
 -- ══════════════════════════════════════════════════════════════
 local function IsFinite(n)
     if type(n) ~= "number" then return false end
@@ -41,15 +57,15 @@ local function IsFinite(n)
 end
 
 local function IsCharacterPart(part)
-    local model = part:FindFirstAncestorOfClass("Model")
-    return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
+    local m = part:FindFirstAncestorOfClass("Model")
+    return m ~= nil and m:FindFirstChildOfClass("Humanoid") ~= nil
 end
 
 -- ══════════════════════════════════════════════════════════════
---  1. OBJECT SCANNER
+--  1. OBJECT SCANNER  (V3.1: Scan + DedupeAssemblies — tetap)
 -- ══════════════════════════════════════════════════════════════
-local function Scan(pos, radius, params)
-    return Workspace:GetPartBoundsInRadius(pos, radius, params)
+local function Scan(pos, params)
+    return Workspace:GetPartBoundsInRadius(pos, CONFIG.ShieldRadius, params)
 end
 
 local function DedupeAssemblies(parts)
@@ -65,38 +81,24 @@ local function DedupeAssemblies(parts)
 end
 
 -- ══════════════════════════════════════════════════════════════
---  2. OBJECT VALIDATOR (urutan sesuai spesifikasi)
+--  2. OBJECT VALIDATOR  (V3.1: ValidateAssembly — ditambah limit)
 -- ══════════════════════════════════════════════════════════════
-local function ValidateAssembly(assembly)
-    -- 1. root exists
-    if not assembly then return false end
-    if not assembly:IsA("BasePart") then return false end
-
-    -- 2. di Workspace
-    if not assembly.Parent then return false end
-    if not assembly:IsDescendantOf(Workspace) then return false end
-
-    -- 3. Anchored (root, bukan part yang dipindai)
-    if assembly.Anchored then return false end
-
-    -- tambahan: bukan karakter pemain / NPC
-    if IsCharacterPart(assembly) then return false end
-
-    -- 4. baca massa
-    local mass = assembly.AssemblyMass
-
-    -- 5. finite (menolak NaN, +inf, -inf)
+local function ValidateAssembly(asm)
+    if not asm or not asm:IsA("BasePart") then return false end
+    if not asm.Parent or not asm:IsDescendantOf(Workspace) then return false end
+    if IsCharacterPart(asm) then return false end
+    if asm.Anchored then return false end                     -- client: skip
+    local mass = asm.AssemblyMass
     if not IsFinite(mass) then return false end
-
-    -- 6. > epsilon
     if mass <= CONFIG.MassEpsilon then return false end
-
-    -- 7. lolos
+    if mass > CONFIG.AssemblyMassLimit then return false end  -- baru
     return true
 end
 
 -- ══════════════════════════════════════════════════════════════
---  3. MOTION ANALYZER
+--  3. MOTION ANALYZER + DISTANCE ANALYZER
+--  V3.1: GetDirection, GetRadialVelocity
+--  Baru: state entering/approaching/inside/leaving
 -- ══════════════════════════════════════════════════════════════
 local function GetDirection(fromPos, toPos)
     local d = toPos - fromPos
@@ -108,56 +110,122 @@ local function GetRadialVelocity(velocity, direction)
     return velocity:Dot(direction)
 end
 
+local function AnalyzeDistance(asm, playerPos)
+    local delta   = asm.Position - playerPos
+    local dist    = delta.Magnitude
+    local dirAway = (dist < 1e-4) and Vector3.new(0, 1, 0) or (delta / dist)
+    local radialV = asm.AssemblyLinearVelocity:Dot(dirAway)
+
+    local state
+    if dist <= CONFIG.SafeDistance then     state = "inside"
+    elseif radialV < -1 then                state = "approaching"
+    elseif radialV >  1 then                state = "leaving"
+    else                                    state = "entering" end
+
+    return { Dist = dist, DirAway = dirAway, RadialVel = radialV, State = state }
+end
+
 -- ══════════════════════════════════════════════════════════════
 --  4. DISTANCE CONTROLLER
+--  V3.1: (1 - d/R)^2
+--  Remake: × VelocityFactor — objek yang menjauh diperlambat gayanya
 -- ══════════════════════════════════════════════════════════════
-local function GetIntensity(dist, radius)
-    local raw = math.clamp(1 - dist / radius, 0, 1)
-    return raw * raw
+local function GetIntensity(dist)
+    if dist <= CONFIG.SafeDistance then return 1 end
+    if dist >= CONFIG.ShieldRadius then return 0 end
+    local t = (CONFIG.ShieldRadius - dist)
+            / (CONFIG.ShieldRadius - CONFIG.SafeDistance)
+    return t * t
+end
+
+local function GetVelocityFactor(radialV)
+    if radialV <= 0 then return 1 end
+    local t = 1 - math.clamp(radialV / CONFIG.MaxAwaySpeed, 0, 1)
+    return 0.2 + 0.8 * t
 end
 
 -- ══════════════════════════════════════════════════════════════
---  5. REPULSION CONTROLLER (hanya ApplyImpulse)
+--  5. REPULSION CONTROLLER
+--  V3.1: ApplyImpulse (one-shot)
+--  Remake: VectorForce (persisten), split anchored/unanchored
 -- ══════════════════════════════════════════════════════════════
-local function ApplyRepulsion(part, direction, intensity)
-    local velocity = part.AssemblyLinearVelocity
-    local radial   = GetRadialVelocity(velocity, direction)
 
-    if radial > 0 then return false end
+-- --- Unanchored Handler ---
+local function SetupUnanchored(asm)
+    if WU.Cache[asm] then return true end
+    local count = 0
+    for _ in pairs(WU.Cache) do count = count + 1 end
+    if count >= CONFIG.MaxObjectCount then return false end
 
-    local vTarget = intensity * CONFIG.MaxPushSpeed
-    local deltaV  = math.max(0, vTarget - radial)
-    if deltaV <= 0 then return false end
+    local att = Instance.new("Attachment")
+    att.Name = "WUBonus_Att"
+    att.Parent = asm
 
-    local mass    = part.AssemblyMass
-    if not IsFinite(mass) then return false end     -- guard ganda sebelum J = m·ΔV
-    local impulse = mass * deltaV
-    if impulse > CONFIG.MaxImpulse then impulse = CONFIG.MaxImpulse end
-    if not IsFinite(impulse) or impulse <= 0 then return false end
+    local vf = Instance.new("VectorForce")
+    vf.Name = "WUBonus_Force"
+    vf.Attachment0 = att
+    vf.RelativeTo = Enum.ActuatorRelativeTo.World
+    vf.ApplyAtCenterOfMass = true
+    vf.Force = Vector3.zero
+    vf.Parent = asm
 
-    pcall(function() part:ApplyImpulse(direction * impulse) end)
+    WU.Cache[asm] = {
+        Kind        = "Unanchored",
+        Attachment  = att,
+        VectorForce = vf,
+        OrigCanCol  = asm.CanCollide,
+    }
     return true
 end
 
--- ══════════════════════════════════════════════════════════════
---  6. STABILITY & COOLDOWN MANAGER
--- ══════════════════════════════════════════════════════════════
-local function CanProcess(root)
-    local now  = os.clock()
-    local last = WideUp.Cooldowns[root]
-    if last and (now - last) < CONFIG.Cooldown then return false end
-    WideUp.Cooldowns[root] = now
-    return true
-end
+local function UpdateUnanchored(asm, info)
+    local d = WU.Cache[asm]
+    if not d or d.Kind ~= "Unanchored" then return end
 
-local function CleanupCooldowns()
-    for k in pairs(WideUp.Cooldowns) do
-        if not k or not k.Parent then WideUp.Cooldowns[k] = nil end
+    local k = GetIntensity(info.Dist) * GetVelocityFactor(info.RadialVel)
+    if k <= 0 then
+        d.VectorForce.Force = Vector3.zero
+        return
+    end
+
+    local m = asm.AssemblyMass
+    local f = math.min(m * k * CONFIG.TargetAcceleration, CONFIG.MaxForce)
+    if IsFinite(f) then
+        d.VectorForce.Force = info.DirAway * f
     end
 end
 
+local function TeardownUnanchored(asm)
+    local d = WU.Cache[asm]
+    if not d then return end
+    pcall(function() d.VectorForce:Destroy() end)
+    pcall(function() d.Attachment:Destroy() end)
+    if asm and asm.Parent and d.OrigCanCol ~= nil then
+        pcall(function() asm.CanCollide = d.OrigCanCol end)
+    end
+    WU.Cache[asm]  = nil
+    WU.States[asm] = nil
+end
+
+-- --- Anchored Handler ---
+-- Client-side: tidak bisa memindahkan anchored secara sah.
+-- Kebijakan: skip. Hook disediakan untuk server-side nanti.
+local function HandleAnchored(asm)
+    if CONFIG.AnchoredPolicy == "Skip" then
+        return   -- tidak diproses
+    end
+    -- Hook: diisi jika nanti ada mekanisme server-side.
+end
+
 -- ══════════════════════════════════════════════════════════════
---  CYCLE
+--  6. STABILITY MANAGER  (V3.1: cooldown — diganti restore)
+-- ══════════════════════════════════════════════════════════════
+local function TeardownAll()
+    for asm in pairs(WU.Cache) do TeardownUnanchored(asm) end
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  CYCLE  (V3.1: RunCycle — tetap strukturnya)
 -- ══════════════════════════════════════════════════════════════
 local function RunCycle()
     local char = plr.Character
@@ -170,96 +238,123 @@ local function RunCycle()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { char }
 
-    local parts      = Scan(pos, CONFIG.Radius, params)
+    -- 1. Scan (V3.1)
+    local parts      = Scan(pos, params)
     local assemblies = DedupeAssemblies(parts)
 
-    for _, assembly in ipairs(assemblies) do
-        if assembly ~= root
-            and ValidateAssembly(assembly)
-            and CanProcess(assembly)
-        then
-            local objPos = assembly.Position
-            local dir    = GetDirection(pos, objPos)
-            if dir.Magnitude > 0 then
-                local dist      = (objPos - pos).Magnitude
-                local intensity = GetIntensity(dist, CONFIG.Radius)
-                ApplyRepulsion(assembly, dir, intensity)
+    -- 2. Proses tiap assembly
+    for _, asm in ipairs(assemblies) do
+        if asm ~= root and ValidateAssembly(asm) then
+            if asm.Anchored then
+                HandleAnchored(asm)
+            else
+                SetupUnanchored(asm)
+                local info = AnalyzeDistance(asm, pos)
+                WU.States[asm] = info
+                UpdateUnanchored(asm, info)
             end
+        elseif WU.Cache[asm] then
+            TeardownUnanchored(asm)
+        end
+    end
+
+    -- 3. Teardown yang keluar radius / hilang
+    for asm in pairs(WU.Cache) do
+        local gone = (not asm or not asm.Parent)
+        local far  = false
+        if not gone then
+            far = (asm.Position - pos).Magnitude
+                > CONFIG.ShieldRadius * CONFIG.OutOfRangeFactor
+        end
+        if gone or far then
+            TeardownUnanchored(asm)
         end
     end
 end
 
 -- ══════════════════════════════════════════════════════════════
---  MAIN LOOP
+--  MAIN LOOP  (V3.1: Heartbeat + ScanInterval — tetap)
 -- ══════════════════════════════════════════════════════════════
 addConn(RunService.Heartbeat:Connect(function()
-    if not WideUp.Enabled then return end
-    local now = os.clock()
-    if now - WideUp.LastScan < CONFIG.ScanInterval then return end
-    WideUp.LastScan = now
-    RunCycle()
+    if WU.Enabled then RunCycle() end
 end))
 
-task.spawn(function()
-    while true do task.wait(5); CleanupCooldowns() end
-end)
+-- ══════════════════════════════════════════════════════════════
+--  ENABLE / DISABLE
+-- ══════════════════════════════════════════════════════════════
+local function Enable()
+    pcall(function() settings().Physics.AllowSleep = false end)
+    WU.Enabled = true
+end
+
+local function Disable()
+    WU.Enabled = false
+    if CONFIG.RestoreOnDisable then
+        TeardownAll()
+    else
+        table.clear(WU.Cache)
+    end
+end
+
+WU.Stop = function() Disable(); clearConns() end
 
 -- ══════════════════════════════════════════════════════════════
---  GUI CONTROLLER
+--  GUI  (V3.1: satu GUI — dipertahankan)
 -- ══════════════════════════════════════════════════════════════
-local playerGui = plr:WaitForChild("PlayerGui")
-if playerGui:FindFirstChild("WideUpV3GUI") then playerGui.WideUpV3GUI:Destroy() end
+local pGui = plr:WaitForChild("PlayerGui")
+if pGui:FindFirstChild("WideUpBonusGUI") then pGui.WideUpBonusGUI:Destroy() end
 
 local sg = Instance.new("ScreenGui")
-sg.Name = "WideUpV3GUI"
+sg.Name = "WideUpBonusGUI"
 sg.ResetOnSpawn = false
-sg.Parent = playerGui
+sg.Parent = pGui
 
-local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(250, 94)
-frame.Position = UDim2.new(0.5, -125, 0, 20)
-frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
-frame.BorderSizePixel = 0
-frame.Parent = sg
-Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 8)
+local fr = Instance.new("Frame")
+fr.Size = UDim2.fromOffset(260, 96)
+fr.Position = UDim2.new(0.5, -130, 0, 20)
+fr.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
+fr.BorderSizePixel = 0
+fr.Parent = sg
+Instance.new("UICorner", fr).CornerRadius = UDim.new(0, 8)
 
-local stroke = Instance.new("UIStroke", frame)
-stroke.Color = Color3.fromRGB(255, 100, 100)
+local stroke = Instance.new("UIStroke", fr)
+stroke.Color = Color3.fromRGB(255, 140, 0)
 stroke.Thickness = 2
 
 local btn = Instance.new("TextButton")
 btn.Size = UDim2.new(1, 0, 0, 48)
 btn.BackgroundTransparency = 1
-btn.Text = "WIDE UP V3.1 : OFF"
-btn.TextColor3 = Color3.fromRGB(255, 100, 100)
+btn.Text = "WIDE UP BONUS : OFF"
+btn.TextColor3 = Color3.fromRGB(255, 140, 0)
 btn.Font = Enum.Font.GothamBold
 btn.TextSize = 16
-btn.Parent = frame
+btn.Parent = fr
 
-local info = Instance.new("TextLabel")
-info.Size = UDim2.new(1, -16, 0, 40)
-info.Position = UDim2.fromOffset(8, 50)
-info.BackgroundTransparency = 1
-info.TextColor3 = Color3.fromRGB(140, 140, 140)
-info.Font = Enum.Font.Gotham
-info.TextSize = 11
-info.TextXAlignment = Enum.TextXAlignment.Left
-info.TextYAlignment = Enum.TextYAlignment.Top
-info.Text = string.format(
-    "R=%d  Vmax=%d  cd=%.2fs\nstrict mass validation",
-    CONFIG.Radius, CONFIG.MaxPushSpeed, CONFIG.Cooldown
+local lbl = Instance.new("TextLabel")
+lbl.Size = UDim2.new(1, -16, 0, 40)
+lbl.Position = UDim2.fromOffset(8, 50)
+lbl.BackgroundTransparency = 1
+lbl.TextColor3 = Color3.fromRGB(140, 140, 140)
+lbl.Font = Enum.Font.Gotham
+lbl.TextSize = 11
+lbl.TextXAlignment = Enum.TextXAlignment.Left
+lbl.TextYAlignment = Enum.TextYAlignment.Top
+lbl.Text = string.format(
+    "R=%d safe=%d accel=%d\nVectorForce persisten · distance state",
+    CONFIG.ShieldRadius, CONFIG.SafeDistance, CONFIG.TargetAcceleration
 )
-info.Parent = frame
+lbl.Parent = fr
 
 btn.MouseButton1Click:Connect(function()
-    WideUp.Enabled = not WideUp.Enabled
-    if WideUp.Enabled then
-        btn.Text = "WIDE UP V3.1 : ON"
-        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
-        stroke.Color   = Color3.fromRGB(0, 220, 120)
+    if WU.Enabled then
+        Disable()
+        btn.Text = "WIDE UP BONUS : OFF"
+        btn.TextColor3 = Color3.fromRGB(255, 140, 0)
+        stroke.Color = Color3.fromRGB(255, 140, 0)
     else
-        btn.Text = "WIDE UP V3.1 : OFF"
-        btn.TextColor3 = Color3.fromRGB(255, 100, 100)
-        stroke.Color   = Color3.fromRGB(255, 100, 100)
+        Enable()
+        btn.Text = "WIDE UP BONUS : ON"
+        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
+        stroke.Color = Color3.fromRGB(0, 220, 120)
     end
 end)
