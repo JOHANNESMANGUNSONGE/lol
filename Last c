@@ -1,178 +1,240 @@
 -- ══════════════════════════════════════════════════════════════
---  WIDE UP V3 — Consolidated
---  Satu scanner · satu jalur impuls · satu GUI · satu cooldown
+--  WIDE UP V4 — Persistent Repulsion
+--  Meniru mekanisme UPS v2: constraint persisten + Heartbeat loop
+--  Tujuan berbeda: repulsion (dorong menjauh), bukan formasi
 -- ══════════════════════════════════════════════════════════════
 
--- ── State ────────────────────────────────────────────────────
-if getgenv and getgenv().WideUpV3 then
-    pcall(function() getgenv().WideUpV3.Stop() end)
+if getgenv and getgenv().WideUpV4 then
+    pcall(function() getgenv().WideUpV4.Stop() end)
 end
 
-local WideUp = {
-    Enabled   = false,
-    LastScan  = 0,
-    Cooldowns = {},
-    Conns     = {},
-}
-if getgenv then getgenv().WideUpV3 = WideUp end
+local WideUp = { Enabled = false, ForceCache = {}, Conns = {} }
+if getgenv then getgenv().WideUpV4 = WideUp end
 
 local function addConn(c) table.insert(WideUp.Conns, c); return c end
 local function clearConns()
     for _, c in ipairs(WideUp.Conns) do pcall(function() c:Disconnect() end) end
     table.clear(WideUp.Conns)
 end
-WideUp.Stop = function() WideUp.Enabled = false; clearConns() end
 
--- ── Services ─────────────────────────────────────────────────
 local Players    = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local Workspace  = game:GetService("Workspace")
 local plr = Players.LocalPlayer
 
--- ── Config ───────────────────────────────────────────────────
 local CONFIG = {
-    Radius        = 20,
-    MaxPushSpeed  = 100,    -- V_target maksimum (radial)
-    MaxImpulse    = 8000,   -- batas J
-    Cooldown      = 0.10,   -- per assembly
-    ScanInterval  = 0.05,
-    MassEpsilon   = 1e-4,   -- batas minimum massa valid
+    Radius             = 25,
+    TargetAcceleration = 500,    -- studs/s^2 (skala linear thd intensitas)
+    MaxForce           = 1e6,    -- cap absolut per part
+    OutOfRange         = 1.5,    -- teardown kalau dist > Radius * ini
+    MassEpsilon        = 1e-4,
+    LightDensity       = 0.01,   -- meniru UPS v2
+    DisableCompeting   = true,   -- matikan AlignPosition/BodyX lain saat takeover
 }
 
 -- ══════════════════════════════════════════════════════════════
---  1. OBJECT SCANNER
+--  HELPERS
 -- ══════════════════════════════════════════════════════════════
-local function Scan(pos, radius, params)
-    return Workspace:GetPartBoundsInRadius(pos, radius, params)
+local function IsFinite(n)
+    if type(n) ~= "number" then return false end
+    if n ~= n then return false end
+    if n == math.huge or n == -math.huge then return false end
+    return true
 end
 
-local function DedupeAssemblies(parts)
-    local seen, roots = {}, {}
-    for _, p in ipairs(parts) do
-        local root = p.AssemblyRootPart or p
-        if not seen[root] then
-            seen[root] = true
-            table.insert(roots, root)
-        end
-    end
-    return roots
-end
-
--- ══════════════════════════════════════════════════════════════
---  2. OBJECT VALIDATOR
--- ══════════════════════════════════════════════════════════════
 local function IsCharacterPart(part)
     local model = part:FindFirstAncestorOfClass("Model")
     return model ~= nil and model:FindFirstChildOfClass("Humanoid") ~= nil
 end
 
-local function ValidateObject(part)
-    if not part or not part.Parent then return false end
-    if not part:IsA("BasePart") then return false end
-    if part.Anchored then return false end                       -- V3: skip, tidak di-unanchor
-    if IsCharacterPart(part) then return false end               -- pemain + NPC
+local function ValidatePart(part)
+    if not part or not part:IsA("BasePart") then return false end
+    if not part.Parent then return false end
+    if not part:IsDescendantOf(Workspace) then return false end
+    if part.Anchored then return false end
+    if IsCharacterPart(part) then return false end
     local mass = part.AssemblyMass
-    if not mass or mass ~= mass then return false end            -- NaN
+    if not IsFinite(mass) then return false end
     if mass <= CONFIG.MassEpsilon then return false end
     return true
 end
 
 -- ══════════════════════════════════════════════════════════════
---  3. MOTION ANALYZER
+--  PART SETUP / TEARDOWN  (pola UPS v2: Attachment per part)
 -- ══════════════════════════════════════════════════════════════
-local function GetDirection(fromPos, toPos)
-    local d = toPos - fromPos
-    if d.Magnitude < 1e-4 then return Vector3.zero end
-    return d.Unit
-end
+local function SetupPart(part)
+    if WideUp.ForceCache[part] then return end
 
--- positif = menjauh, negatif = mendekat
-local function GetRadialVelocity(velocity, direction)
-    return velocity:Dot(direction)
-end
+    local origProps       = part.CustomPhysicalProperties
+    local origCanCollide  = part.CanCollide
 
--- ══════════════════════════════════════════════════════════════
---  4. DISTANCE CONTROLLER
--- ══════════════════════════════════════════════════════════════
-local function GetIntensity(dist, radius)
-    local raw = math.clamp(1 - dist / radius, 0, 1)
-    return raw * raw                       -- I = (clamp(1 - d/R))^2
-end
-
--- ══════════════════════════════════════════════════════════════
---  5. REPULSION CONTROLLER  (satu metode: ApplyImpulse)
--- ══════════════════════════════════════════════════════════════
-local function ApplyRepulsion(part, direction, intensity)
-    local velocity = part.AssemblyLinearVelocity
-    local radial   = GetRadialVelocity(velocity, direction)
-
-    -- Rule: objek yang sudah bergerak menjauh tidak perlu didorong
-    if radial > 0 then return false end
-
-    -- ΔV = max(0, V_target - V_radial)
-    local vTarget = intensity * CONFIG.MaxPushSpeed
-    local deltaV  = math.max(0, vTarget - radial)
-    if deltaV <= 0 then return false end
-
-    -- J = m · ΔV, dibatasi
-    local mass    = part.AssemblyMass
-    local impulse = mass * deltaV
-    if impulse > CONFIG.MaxImpulse then impulse = CONFIG.MaxImpulse end
-    if impulse <= 0 then return false end
-
-    -- Satu-satunya jalur manipulasi fisik:
-    pcall(function() part:ApplyImpulse(direction * impulse) end)
-    return true
-end
-
--- ══════════════════════════════════════════════════════════════
---  6. STABILITY & COOLDOWN MANAGER
--- ══════════════════════════════════════════════════════════════
-local function CanProcess(root)
-    local now  = os.clock()
-    local last = WideUp.Cooldowns[root]
-    if last and (now - last) < CONFIG.Cooldown then return false end
-    WideUp.Cooldowns[root] = now
-    return true
-end
-
-local function CleanupCooldowns()
-    for k in pairs(WideUp.Cooldowns) do
-        if not k or not k.Parent then WideUp.Cooldowns[k] = nil end
+    -- Matikan constraint pesaing (mis. AlignPosition dari UPS v2)
+    local disabled = {}
+    if CONFIG.DisableCompeting then
+        for _, child in ipairs(part:GetChildren()) do
+            if (child:IsA("AlignPosition") or child:IsA("AlignOrientation")
+                or child:IsA("BodyPosition") or child:IsA("BodyGyro")
+                or child:IsA("BodyVelocity"))
+                and child.Enabled then
+                disabled[#disabled + 1] = { Constraint = child }
+                pcall(function() child.Enabled = false end)
+            end
+        end
     end
+
+    -- Attachment + VectorForce (persistent, seperti UPS v2)
+    local att = Instance.new("Attachment")
+    att.Name = "WideUp_Attachment"
+    att.Parent = part
+
+    local vf = Instance.new("VectorForce")
+    vf.Name = "WideUp_Force"
+    vf.Attachment0 = att
+    vf.RelativeTo = Enum.ActuatorRelativeTo.World
+    vf.ApplyAtCenterOfMass = true
+    vf.Force = Vector3.zero
+    vf.Parent = part
+
+    -- Ringan (mimic UPS v2)
+    pcall(function()
+        part.CustomPhysicalProperties = PhysicalProperties.new(
+            CONFIG.LightDensity, 0, 0, 0, 0)
+    end)
+    part.CanCollide = false
+
+    WideUp.ForceCache[part] = {
+        Attachment          = att,
+        VectorForce         = vf,
+        OrigPhysProps       = origProps,
+        OrigCanCollide      = origCanCollide,
+        DisabledConstraints = disabled,
+    }
+end
+
+local function TeardownPart(part)
+    local data = WideUp.ForceCache[part]
+    if not data then return end
+
+    pcall(function() data.VectorForce:Destroy() end)
+    pcall(function() data.Attachment:Destroy() end)
+
+    if part and part.Parent then
+        if data.OrigPhysProps then
+            pcall(function() part.CustomPhysicalProperties = data.OrigPhysProps end)
+        end
+        pcall(function() part.CanCollide = data.OrigCanCollide end)
+
+        for _, d in ipairs(data.DisabledConstraints) do
+            pcall(function() d.Constraint.Enabled = true end)
+        end
+    end
+
+    WideUp.ForceCache[part] = nil
 end
 
 -- ══════════════════════════════════════════════════════════════
---  CYCLE
+--  PHYSICS SETTINGS  (mimic UPS v2)
 -- ══════════════════════════════════════════════════════════════
-local function RunCycle()
+local function ApplyPhysicsSettings()
+    pcall(function() settings().Physics.AllowSleep = false end)
+    pcall(function()
+        settings().Physics.PhysicsEnvironmentalThrottle =
+            Enum.EnviromentalPhysicsThrottle.Disabled
+    end)
+    pcall(function()
+        sethiddenproperty(plr, "SimulationRadius", math.huge)
+        sethiddenproperty(plr, "MaxSimulationRadius", math.huge)
+    end)
+end
+
+-- ══════════════════════════════════════════════════════════════
+--  SCAN
+-- ══════════════════════════════════════════════════════════════
+local function GetAssembliesInRadius()
     local char = plr.Character
-    if not char then return end
+    if not char then return {}, nil end
     local root = char:FindFirstChild("HumanoidRootPart")
-    if not root or not root.Parent then return end
+    if not root or not root.Parent then return {}, nil end
 
     local pos = root.Position
     local params = OverlapParams.new()
     params.FilterType = Enum.RaycastFilterType.Exclude
     params.FilterDescendantsInstances = { char }
 
-    local parts      = Scan(pos, CONFIG.Radius, params)
-    local assemblies = DedupeAssemblies(parts)
+    local parts = Workspace:GetPartBoundsInRadius(pos, CONFIG.Radius, params)
+    local seen, assemblies = {}, {}
+    for _, p in ipairs(parts) do
+        local asm = p.AssemblyRootPart or p
+        if not seen[asm] then
+            seen[asm] = true
+            assemblies[#assemblies + 1] = asm
+        end
+    end
+    return assemblies, pos
+end
 
-    for _, assembly in ipairs(assemblies) do
-        -- Jangan sentuh root pemain sendiri
-        if assembly ~= root
-            and ValidateObject(assembly)
-            and CanProcess(assembly)
-        then
-            local objPos = assembly.Position
-            local dir    = GetDirection(pos, objPos)
-            if dir.Magnitude > 0 then
-                local dist      = (objPos - pos).Magnitude
-                local intensity = GetIntensity(dist, CONFIG.Radius)
-                ApplyRepulsion(assembly, dir, intensity)
+-- ══════════════════════════════════════════════════════════════
+--  UPDATE — dipanggil setiap Heartbeat
+-- ══════════════════════════════════════════════════════════════
+local function Update()
+    local assemblies, playerPos = GetAssembliesInRadius()
+    if not playerPos then return end
+
+    local radius     = CONFIG.Radius
+    local outOfRange = radius * CONFIG.OutOfRange
+
+    -- 1. Setup part baru
+    for _, asm in ipairs(assemblies) do
+        if not WideUp.ForceCache[asm] and ValidatePart(asm) then
+            SetupPart(asm)
+        end
+    end
+
+    -- 2. Update gaya tiap part yang ter-cache
+    local toTeardown = {}
+    for part, data in pairs(WideUp.ForceCache) do
+        local keep = true
+
+        if not part or not part.Parent then
+            keep = false
+        else
+            local dist = (part.Position - playerPos).Magnitude
+            if dist > outOfRange then
+                keep = false
+            else
+                local mass = part.AssemblyMass
+                if not IsFinite(mass) or mass <= CONFIG.MassEpsilon then
+                    keep = false
+                else
+                    local dir = part.Position - playerPos
+                    if dir.Magnitude < 1e-4 then
+                        dir = Vector3.new(0, 1, 0)
+                    else
+                        dir = dir.Unit
+                    end
+
+                    local intensity = math.clamp(1 - dist / radius, 0, 1)
+                    intensity = intensity * intensity
+
+                    -- F = m × a, dengan a = intensity × TargetAcceleration
+                    local forceMag = mass * intensity * CONFIG.TargetAcceleration
+                    if forceMag > CONFIG.MaxForce then
+                        forceMag = CONFIG.MaxForce
+                    end
+
+                    data.VectorForce.Force = dir * forceMag
+                end
             end
         end
+
+        if not keep then
+            toTeardown[#toTeardown + 1] = part
+        end
+    end
+
+    -- 3. Teardown part yang tidak valid / jauh
+    for _, part in ipairs(toTeardown) do
+        TeardownPart(part)
     end
 end
 
@@ -180,36 +242,46 @@ end
 --  MAIN LOOP
 -- ══════════════════════════════════════════════════════════════
 addConn(RunService.Heartbeat:Connect(function()
-    if not WideUp.Enabled then return end
-    local now = os.clock()
-    if now - WideUp.LastScan < CONFIG.ScanInterval then return end
-    WideUp.LastScan = now
-    RunCycle()
+    if WideUp.Enabled then Update() end
 end))
 
-task.spawn(function()
-    while true do
-        task.wait(5)
-        CleanupCooldowns()
+-- ══════════════════════════════════════════════════════════════
+--  ENABLE / DISABLE
+-- ══════════════════════════════════════════════════════════════
+local function Disable()
+    WideUp.Enabled = false
+    for part, _ in pairs(WideUp.ForceCache) do
+        TeardownPart(part)
     end
-end)
+    table.clear(WideUp.ForceCache)
+end
+
+WideUp.Stop = function()
+    Disable()
+    clearConns()
+end
+
+local function Enable()
+    ApplyPhysicsSettings()
+    WideUp.Enabled = true
+end
 
 -- ══════════════════════════════════════════════════════════════
---  GUI CONTROLLER
+--  GUI
 -- ══════════════════════════════════════════════════════════════
 local playerGui = plr:WaitForChild("PlayerGui")
-if playerGui:FindFirstChild("WideUpV3GUI") then
-    playerGui.WideUpV3GUI:Destroy()
+if playerGui:FindFirstChild("WideUpV4GUI") then
+    playerGui.WideUpV4GUI:Destroy()
 end
 
 local sg = Instance.new("ScreenGui")
-sg.Name = "WideUpV3GUI"
+sg.Name = "WideUpV4GUI"
 sg.ResetOnSpawn = false
 sg.Parent = playerGui
 
 local frame = Instance.new("Frame")
-frame.Size = UDim2.fromOffset(250, 94)
-frame.Position = UDim2.new(0.5, -125, 0, 20)
+frame.Size = UDim2.fromOffset(260, 104)
+frame.Position = UDim2.new(0.5, -130, 0, 20)
 frame.BackgroundColor3 = Color3.fromRGB(15, 15, 15)
 frame.BorderSizePixel = 0
 frame.Parent = sg
@@ -222,15 +294,15 @@ stroke.Thickness = 2
 local btn = Instance.new("TextButton")
 btn.Size = UDim2.new(1, 0, 0, 48)
 btn.BackgroundTransparency = 1
-btn.Text = "WIDE UP V3 : OFF"
+btn.Text = "WIDE UP V4 : OFF"
 btn.TextColor3 = Color3.fromRGB(255, 100, 100)
 btn.Font = Enum.Font.GothamBold
 btn.TextSize = 16
 btn.Parent = frame
 
 local info = Instance.new("TextLabel")
-info.Size = UDim2.new(1, -16, 0, 40)
-info.Position = UDim2.fromOffset(8, 50)
+info.Size = UDim2.new(1, -16, 0, 50)
+info.Position = UDim2.fromOffset(8, 52)
 info.BackgroundTransparency = 1
 info.TextColor3 = Color3.fromRGB(140, 140, 140)
 info.Font = Enum.Font.Gotham
@@ -238,20 +310,21 @@ info.TextSize = 11
 info.TextXAlignment = Enum.TextXAlignment.Left
 info.TextYAlignment = Enum.TextYAlignment.Top
 info.Text = string.format(
-    "R=%d  Vmax=%d  cd=%.2fs\nimpulse-only · no force hooks",
-    CONFIG.Radius, CONFIG.MaxPushSpeed, CONFIG.Cooldown
+    "R=%d  accel=%d  cap=1e6\nVectorForce persisten · continuous",
+    CONFIG.Radius, CONFIG.TargetAcceleration
 )
 info.Parent = frame
 
 btn.MouseButton1Click:Connect(function()
-    WideUp.Enabled = not WideUp.Enabled
     if WideUp.Enabled then
-        btn.Text = "WIDE UP V3 : ON"
-        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
-        stroke.Color   = Color3.fromRGB(0, 220, 120)
-    else
-        btn.Text = "WIDE UP V3 : OFF"
+        Disable()
+        btn.Text = "WIDE UP V4 : OFF"
         btn.TextColor3 = Color3.fromRGB(255, 100, 100)
         stroke.Color   = Color3.fromRGB(255, 100, 100)
+    else
+        Enable()
+        btn.Text = "WIDE UP V4 : ON"
+        btn.TextColor3 = Color3.fromRGB(0, 220, 120)
+        stroke.Color   = Color3.fromRGB(0, 220, 120)
     end
 end)
