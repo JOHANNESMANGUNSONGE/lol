@@ -1,29 +1,22 @@
 --═══════════════════════════════════════════════════════════════════════════════
---  SPECTRE-SPY v1.3 "SAFE DIAGNOSTIC MONOLITH — HARDENED"
---  Integrasi perbaikan audit v1.2 + v1.3:
---   [A] Scheduler 3-lapis cleanup (self / defer / sweep)
---   [B] GetTextBoundsParams.Font memakai Font.fromEnum
---   [C] Spectre.Unload dideklarasikan SEBELUM early-return GUI
---   [D] CodeGen: table.pack + branch OnClientEvent
---   [E] Fallback hook tidak memakai elseif
---   [F] Security Audit: metrik jujur + disclaimer
---   [G.1] Clear Logs mengosongkan RemoteButtons
---   [G.2] DoNotStackArgs cek method + arah
---   [G.3] OnClientInvoke advisory (opsional hook callback)
---   [G.4] Teleport Persistence pakai TextBox input
---   [G.5] trampoline_call deteksi yield
---   + semua fix #1–#13 dari v1.2
+--  SPECTRE-SPY v1.3.1 "SAFE DIAGNOSTIC MONOLITH — HARDENED + GUI FIX"
+--  Perbaikan v1.3.1 atas error "attempt to call a nil value":
+--   [#G1] getProtectedGuiParent multi-candidate (gethui/CoreGui/PlayerGui)
+--   [#G2] addActionBtn guard nil callback
+--   [#G3] RemoteButtons forward-declared SEBELUM callback
+--   [#G4] LocalPlayer wait dengan timeout (anti-hang)
+--   [#G5] Font.fromEnum safety wrapper
 --═══════════════════════════════════════════════════════════════════════════════
 
 local _ENV_ROOT = getgenv and getgenv() or _G
 
---══════════════ 0. SINGLETON GUARD ══════════════
+--═══ 0. SINGLETON GUARD ═══
 if _ENV_ROOT.__SPECTRE_SPY_INSTANCE and type(_ENV_ROOT.__SPECTRE_SPY_INSTANCE.Unload) == "function" then
     pcall(_ENV_ROOT.__SPECTRE_SPY_INSTANCE.Unload)
 end
 
 local Spectre = {
-    Version = "1.3.0-SafeDiagnostic-Hardened",
+    Version = "1.3.1-SafeDiagnostic-Hardened",
     Running = true,
     Modules = {},
     Connections = {},
@@ -51,40 +44,46 @@ local Spectre = {
 }
 _ENV_ROOT.__SPECTRE_SPY_INSTANCE = Spectre
 
---══════════════ 1. SERVICE RESOLVER ══════════════
+--═══ 1. SERVICES ═══
 local ServiceCache = {}
-local __lt = {
-    gs = function(name)
-        if ServiceCache[name] then return ServiceCache[name] end
-        local ok, srv = pcall(function()
-            return cloneref and cloneref(game:GetService(name)) or game:GetService(name)
-        end)
-        if ok and srv then ServiceCache[name] = srv end
-        return srv
-    end,
-}
-local Players = __lt.gs("Players")
-local Workspace = __lt.gs("Workspace")
-local RunService = __lt.gs("RunService")
-local UserInputService = __lt.gs("UserInputService")
-local HttpService = __lt.gs("HttpService")
-local TextService = __lt.gs("TextService")
-local ContentProvider = __lt.gs("ContentProvider")
-local CoreGui = __lt.gs("CoreGui")
-
-local LP = Players.LocalPlayer
-if not LP then
-    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
-    LP = Players.LocalPlayer
+local function getService(name)
+    if ServiceCache[name] then return ServiceCache[name] end
+    local ok, srv = pcall(function()
+        return cloneref and cloneref(game:GetService(name)) or game:GetService(name)
+    end)
+    if ok and srv then ServiceCache[name] = srv end
+    return srv
 end
 
+local Players = getService("Players")
+local Workspace = getService("Workspace")
+local UserInputService = getService("UserInputService")
+local HttpService = getService("HttpService")
+local TextService = getService("TextService")
+local ContentProvider = getService("ContentProvider")
+local CoreGui = getService("CoreGui")
+
+-- [#G4] LocalPlayer dengan timeout
+local LP = Players.LocalPlayer
+if not LP then
+    local t0 = os.clock()
+    while not LP and (os.clock() - t0) < 10 do
+        task.wait(0.1)
+        LP = Players.LocalPlayer
+    end
+end
+if not LP then
+    warn("[SPECTRE-SPY] LocalPlayer tidak tersedia dalam 10 detik — script berhenti.")
+    return
+end
+
+--═══ 2. SAFE UTILS ═══
 local function SafePack(...) return { n = select("#", ...), ... } end
 local function SafeUnpack(packed, i, j)
     if type(packed) ~= "table" then return end
     return table.unpack(packed, i or 1, j or packed.n or #packed)
 end
 
--- [G.5] trampoline_call kini mendeteksi yield
 local function trampoline_call(fn, ...)
     if type(fn) ~= "function" then return false, "not a function" end
     local args = SafePack(...)
@@ -95,7 +94,7 @@ local function trampoline_call(fn, ...)
     if not ok then return false, res end
     if coroutine.status(co) ~= "dead" then
         return false, string.format(
-            "function yielded (status=%s); trampoline hanya mendukung sinkron. Gunakan task.spawn.",
+            "function yielded (status=%s); trampoline hanya mendukung sinkron.",
             coroutine.status(co))
     end
     return SafeUnpack(res)
@@ -107,34 +106,39 @@ local function GetDebugId(inst)
     return ok and id or tostring(inst)
 end
 
--- [B] GetTextBoundsParams.Font memakai objek Font
+-- [#G5] Font.fromEnum safety
+local function makeFont(enumFont)
+    if typeof(enumFont) == "Font" then return enumFont end
+    if typeof(enumFont) == "EnumItem" then
+        local ok, f = pcall(function() return Font.fromEnum(enumFont) end)
+        if ok and f then return f end
+    end
+    local ok, f = pcall(function() return Font.fromEnum(Enum.Font.Code) end)
+    if ok and f then return f end
+    return nil
+end
+
 local function GetTextBounds(text, fontSize, font, maxWidth)
     local ok, bounds = pcall(function()
         local params = Instance.new("GetTextBoundsParams")
         params.Text = tostring(text)
-        local f = font or Enum.Font.Code
-        if typeof(f) == "EnumItem" then
-            params.Font = Font.fromEnum(f)
-        elseif typeof(f) == "Font" then
-            params.Font = f
-        else
-            params.Font = Font.fromEnum(Enum.Font.Code)
-        end
+        local f = makeFont(font or Enum.Font.Code)
+        if f then params.Font = f end
         params.Size = fontSize or 14
         params.Width = maxWidth or 1000
         return TextService:GetTextBoundsAsync(params)
     end)
     if ok and bounds then return bounds end
-    local fallbackEnum = (typeof(font) == "EnumItem") and font or Enum.Font.Code
+    local fbEnum = (typeof(font) == "EnumItem") and font or Enum.Font.Code
     local ok2, v2 = pcall(function()
         return TextService:GetTextSize(
-            tostring(text), fontSize or 14, fallbackEnum,
+            tostring(text), fontSize or 14, fbEnum,
             Vector2.new(maxWidth or 1000, 1000))
     end)
     return ok2 and v2 or Vector2.new(#tostring(text) * 7, fontSize or 14)
 end
 
---══════════════ 2. EXECUTOR PROBE ══════════════
+--═══ 3. EXECUTOR PROBE ═══
 local Exec = {}
 do
     local function probe(names)
@@ -153,23 +157,23 @@ do
     Exec.hookfunction = probe({"hookfunction", "replaceclosure"})
     Exec.hookmetamethod = probe({"hookmetamethod"})
     Exec.newcclosure = probe({"newcclosure"}) or function(f) return f end
-    Exec.islclosure = probe({"islclosure"}) or function(f) return type(f) == "function" and debug.info(f, "s") ~= "[C]" end
-    Exec.isourclosure = probe({"isourclosure", "checkclosure", "isexecutorclosure"}) or function() return false end
-    Exec.getprotos = probe({"getprotos"}) or (debug and debug.getprotos)
-    Exec.getupvalues = probe({"getupvalues"}) or (debug and debug.getupvalues)
+    Exec.islclosure = probe({"islclosure"}) or function(f)
+        return type(f) == "function" and debug.info(f, "s") ~= "[C]"
+    end
+    Exec.isourclosure = probe({"isourclosure", "checkclosure", "isexecutorclosure"})
+        or function() return false end
     Exec.getconstants = probe({"getconstants"}) or (debug and debug.getconstants)
+    Exec.getupvalues = probe({"getupvalues"}) or (debug and debug.getupvalues)
     Exec.setclipboard = probe({"setclipboard", "toclipboard"})
     Exec.decompile = probe({"decompile"})
     Exec.gethui = probe({"gethui"})
     Exec.queue_on_teleport = probe({"queue_on_teleport"}) or (syn and syn.queue_on_teleport)
-    Exec.run_on_actor = probe({"run_on_actor"})
     Exec.writefile = probe({"writefile"})
     Exec.readfile = probe({"readfile"})
     Exec.isfile = probe({"isfile"})
     Exec.isfolder = probe({"isfolder"})
     Exec.makefolder = probe({"makefolder"})
     Exec.appendfile = probe({"appendfile"})
-    -- [G.3] callback value API opsional
     Exec.getcallbackvalue = probe({"getcallbackvalue"})
     Exec.setcallbackvalue = probe({"setcallbackvalue"})
 
@@ -186,7 +190,7 @@ local function safeGetCallingScript()
     return (ok and c) or nil
 end
 
---══════════════ 3. SCHEDULER 3-LAPIS (A) ══════════════
+--═══ 4. SCHEDULER (3-layer cleanup) ═══
 local Scheduler = { Active = true }
 
 local function cleanupThreads()
@@ -213,11 +217,9 @@ function Scheduler.Spawn(fn, ...)
         if Spectre.Running and Scheduler.Active then
             pcall(fn, SafeUnpack(args))
         end
-        -- Lapis 1: berjalan setelah resume
         if th then maybeRemoveThread(th) end
     end)
     table.insert(Spectre.Threads, th)
-    -- Lapis 2: untuk fungsi non-yield (th baru di-assign setelah fn selesai)
     task.defer(function()
         if coroutine.status(th) == "dead" then maybeRemoveThread(th) end
     end)
@@ -238,7 +240,7 @@ function Scheduler.Delay(sec, fn, ...)
     return th
 end
 
---══════════════ 4. COMMUNICATOR ══════════════
+--═══ 5. COMMUNICATOR ═══
 local Communicator = {}
 do
     local bus = Instance.new("BindableEvent")
@@ -251,14 +253,16 @@ do
     end
     function Communicator.Connect(event, cb)
         local conn = bus.Event:Connect(function(evName, packed)
-            if Spectre.Running and evName == event then pcall(cb, SafeUnpack(packed)) end
+            if Spectre.Running and evName == event then
+                pcall(cb, SafeUnpack(packed))
+            end
         end)
         table.insert(Spectre.Connections, conn)
         return conn
     end
 end
 
---══════════════ 5. PERSISTENCE ══════════════
+--═══ 6. PERSISTENCE ═══
 local MAX_LOG_BUFFER = 500
 local ALLOWED_PATH_MODES = { WaitForChild = true, Dot = true, FindFirstChild = true }
 
@@ -270,12 +274,17 @@ local Storage = {
 
 local function ensureFolders()
     if not (Exec.isfolder and Exec.makefolder) then
-        Storage.StorageAvailable = false; return false
+        Storage.StorageAvailable = false
+        return false
     end
     local ok1 = true
-    if not Exec.isfolder(Storage.Folder) then ok1 = pcall(Exec.makefolder, Storage.Folder) end
+    if not Exec.isfolder(Storage.Folder) then
+        ok1 = pcall(Exec.makefolder, Storage.Folder)
+    end
     local ok2 = true
-    if ok1 and not Exec.isfolder(Storage.LogFolder) then ok2 = pcall(Exec.makefolder, Storage.LogFolder) end
+    if ok1 and not Exec.isfolder(Storage.LogFolder) then
+        ok2 = pcall(Exec.makefolder, Storage.LogFolder)
+    end
     Storage.StorageAvailable = (ok1 and ok2)
     return Storage.StorageAvailable
 end
@@ -283,10 +292,14 @@ end
 function Storage.SaveSettings()
     if not (Exec.writefile and ensureFolders()) then return false end
     local data = {
-        PathMode = Spectre.State.PathMode, LogClientEvents = Spectre.State.LogClientEvents,
-        AutoBlockEnabled = Spectre.State.AutoBlockEnabled, AutoBlockThreshold = Spectre.State.AutoBlockThreshold,
-        DoNotStackArgs = Spectre.State.DoNotStackArgs, MaxRemotes = Spectre.State.MaxRemotes,
-        BlockList = Spectre.State.BlockList, IgnoreList = Spectre.State.IgnoreList,
+        PathMode = Spectre.State.PathMode,
+        LogClientEvents = Spectre.State.LogClientEvents,
+        AutoBlockEnabled = Spectre.State.AutoBlockEnabled,
+        AutoBlockThreshold = Spectre.State.AutoBlockThreshold,
+        DoNotStackArgs = Spectre.State.DoNotStackArgs,
+        MaxRemotes = Spectre.State.MaxRemotes,
+        BlockList = Spectre.State.BlockList,
+        IgnoreList = Spectre.State.IgnoreList,
     }
     local ok, encoded = pcall(HttpService.JSONEncode, HttpService, data)
     if not ok or type(encoded) ~= "string" then return false end
@@ -297,27 +310,40 @@ local function clampNumber(v, d, mn, mx)
     if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return d end
     return math.clamp(v, mn, mx)
 end
+
 local function sanitizeStringMap(t)
     if type(t) ~= "table" then return nil end
     local c = {}
-    for k, v in pairs(t) do if type(k) == "string" and v == true then c[k] = true end end
+    for k, v in pairs(t) do
+        if type(k) == "string" and v == true then c[k] = true end
+    end
     return c
 end
 
 function Storage.LoadSettings()
-    if not (Exec.isfile and Exec.readfile and Exec.isfile(Storage.ConfigFile)) then return false end
+    if not (Exec.isfile and Exec.readfile and Exec.isfile(Storage.ConfigFile)) then
+        return false
+    end
     local ok, raw = pcall(Exec.readfile, Storage.ConfigFile)
     if not ok or type(raw) ~= "string" then return false end
     local ok2, dec = pcall(HttpService.JSONDecode, HttpService, raw)
     if not ok2 or type(dec) ~= "table" then return false end
-    if type(dec.PathMode) == "string" and ALLOWED_PATH_MODES[dec.PathMode] then Spectre.State.PathMode = dec.PathMode end
+    if type(dec.PathMode) == "string" and ALLOWED_PATH_MODES[dec.PathMode] then
+        Spectre.State.PathMode = dec.PathMode
+    end
     if type(dec.LogClientEvents) == "boolean" then Spectre.State.LogClientEvents = dec.LogClientEvents end
     if type(dec.AutoBlockEnabled) == "boolean" then Spectre.State.AutoBlockEnabled = dec.AutoBlockEnabled end
     if type(dec.DoNotStackArgs) == "boolean" then Spectre.State.DoNotStackArgs = dec.DoNotStackArgs end
-    if dec.MaxRemotes ~= nil then Spectre.State.MaxRemotes = math.floor(clampNumber(dec.MaxRemotes, Spectre.State.MaxRemotes, 10, 2000)) end
-    if dec.AutoBlockThreshold ~= nil then Spectre.State.AutoBlockThreshold = clampNumber(dec.AutoBlockThreshold, Spectre.State.AutoBlockThreshold, 1, 1000) end
-    local cb = sanitizeStringMap(dec.BlockList); if cb then Spectre.State.BlockList = cb end
-    local ci = sanitizeStringMap(dec.IgnoreList); if ci then Spectre.State.IgnoreList = ci end
+    if dec.MaxRemotes ~= nil then
+        Spectre.State.MaxRemotes = math.floor(clampNumber(dec.MaxRemotes, Spectre.State.MaxRemotes, 10, 2000))
+    end
+    if dec.AutoBlockThreshold ~= nil then
+        Spectre.State.AutoBlockThreshold = clampNumber(dec.AutoBlockThreshold, Spectre.State.AutoBlockThreshold, 1, 1000)
+    end
+    local cb = sanitizeStringMap(dec.BlockList)
+    if cb then Spectre.State.BlockList = cb end
+    local ci = sanitizeStringMap(dec.IgnoreList)
+    if ci then Spectre.State.IgnoreList = ci end
     return true
 end
 
@@ -333,15 +359,14 @@ Scheduler.Spawn(function()
     while Spectre.Running and Scheduler.Active do
         task.wait(2.5)
 
-        -- [A-Lapis3] Sweep thread mati
+        -- sweep thread mati
         for i = #Spectre.Threads, 1, -1 do
             local t = Spectre.Threads[i]
             if type(t) ~= "thread" or coroutine.status(t) == "dead" then
                 table.remove(Spectre.Threads, i)
             end
         end
-
-        -- [FIX #12] Prune RateCounters
+        -- prune RateCounters
         local nowClock = os.clock()
         for k, rc in pairs(Spectre.State.RateCounters) do
             if type(rc) == "table" and (nowClock - (rc.windowStart or 0)) > 10 then
@@ -371,22 +396,9 @@ Scheduler.Spawn(function()
     end
 end)
 
---══════════════ 6. DATA-TO-CODE ══════════════
+--═══ 7. DATA-TO-CODE ═══
 local DataToCode = {}
 do
-    local GlobalFunctionMap = {}
-    pcall(function()
-        local renv = Exec.getrenv()
-        for k, v in pairs(renv) do
-            if type(v) == "function" then GlobalFunctionMap[v] = tostring(k)
-            elseif type(v) == "table" and k ~= "_G" and k ~= "shared" then
-                for k2, v2 in pairs(v) do
-                    if type(v2) == "function" then GlobalFunctionMap[v2] = tostring(k) .. "." .. tostring(k2) end
-                end
-            end
-        end
-    end)
-
     local function getNilCode(name, cn) return string.format("getNil(%q, %q)", tostring(name), tostring(cn)) end
 
     local function getInstancePath(inst, mode)
@@ -405,7 +417,10 @@ do
         for i, obj in ipairs(chain) do
             if i == 1 then
                 local ok, srv = pcall(game.GetService, game, obj.ClassName)
-                if ok and srv == obj then path = string.format("game:GetService(%q)", obj.ClassName); continue end
+                if ok and srv == obj then
+                    path = string.format("game:GetService(%q)", obj.ClassName)
+                    continue
+                end
             end
             local name = obj.Name
             local valid = name:match("^[%a_][%w_]*$") ~= nil
@@ -434,20 +449,6 @@ do
         end
         return '"' .. table.concat(o) .. '"'
     end
-    DataToCode.ToUnicode = escapeString
-
-    local function serializeBuffer(buf)
-        if typeof(buf) ~= "buffer" then return "buffer.create(0)" end
-        local len = buffer.len(buf)
-        if len == 0 then return "buffer.create(0)" end
-        local lim = math.min(len, 64)
-        local bytes = {}
-        for i = 0, lim - 1 do table.insert(bytes, tostring(buffer.readu8(buf, i))) end
-        if len <= 64 then
-            return string.format("(function() local b = buffer.create(%d); local d = {%s}; for i,v in ipairs(d) do buffer.writeu8(b, i-1, v) end; return b end)()", len, table.concat(bytes, ","))
-        end
-        return string.format("--[[ TRUNCATED %d->%d ]] (function() local b = buffer.create(%d); local d = {%s}; for i,v in ipairs(d) do buffer.writeu8(b, i-1, v) end; return b end)()", len, lim, lim, table.concat(bytes, ","))
-    end
 
     local function fmtNum(n)
         if n ~= n then return "0/0" end
@@ -467,36 +468,63 @@ do
     local Serializers = {
         ["nil"] = function() return "nil" end,
         ["boolean"] = function(v) return v and "true" or "false" end,
-        ["number"] = fmtNum, ["string"] = escapeString, ["buffer"] = serializeBuffer,
+        ["number"] = fmtNum,
+        ["string"] = escapeString,
+        ["buffer"] = function(buf)
+            if typeof(buf) ~= "buffer" then return "buffer.create(0)" end
+            local len = buffer.len(buf)
+            if len == 0 then return "buffer.create(0)" end
+            local lim = math.min(len, 64)
+            local bytes = {}
+            for i = 0, lim - 1 do table.insert(bytes, tostring(buffer.readu8(buf, i))) end
+            return string.format("(function() local b = buffer.create(%d); local d={%s}; for i,v in ipairs(d) do buffer.writeu8(b,i-1,v) end; return b end)()",
+                lim, table.concat(bytes, ","))
+        end,
         ["thread"] = function(v) return string.format("nil --[[ %s ]]", tostring(v)) end,
         ["userdata"] = function(v) return string.format("newproxy(true) --[[ %s ]]", tostring(v)) end,
         ["function"] = function(v)
-            if GlobalFunctionMap[v] then return GlobalFunctionMap[v] end
             local n = debug.info and debug.info(v, "n") or ""
-            return string.format("function() end --[[ %s ]]", n ~= "" and n or tostring(v))
+            return string.format("function() end --[[ %s ]]", n ~= "" and n or "anon")
         end,
         ["BrickColor"] = function(v) return string.format("BrickColor.new(%q)", v.Name) end,
         ["CFrame"] = function(v)
-            local c = {v:GetComponents()}; local s = {}
+            local c = {v:GetComponents()}
+            local s = {}
             for i = 1, 12 do s[i] = fmtNum(c[i]) end
             return string.format("CFrame.new(%s)", table.concat(s, ", "))
         end,
-        ["Color3"] = function(v) return string.format("Color3.fromRGB(%d,%d,%d)", math.round(v.R*255), math.round(v.G*255), math.round(v.B*255)) end,
+        ["Color3"] = function(v)
+            return string.format("Color3.fromRGB(%d,%d,%d)",
+                math.round(v.R*255), math.round(v.G*255), math.round(v.B*255))
+        end,
         ["ColorSequence"] = function(v) return serializeKeypoints(v.Keypoints, "ColorSequence") end,
-        ["ColorSequenceKeypoint"] = function(v) return string.format("ColorSequenceKeypoint.new(%s,%s)", fmtNum(v.Time), Convert(v.Value)) end,
+        ["ColorSequenceKeypoint"] = function(v)
+            return string.format("ColorSequenceKeypoint.new(%s,%s)", fmtNum(v.Time), Convert(v.Value))
+        end,
         ["EnumItem"] = function(v) return string.format("Enum.%s.%s", tostring(v.EnumType), v.Name) end,
         ["Instance"] = function(v) return getInstancePath(v) end,
         ["NumberRange"] = function(v) return string.format("NumberRange.new(%s,%s)", fmtNum(v.Min), fmtNum(v.Max)) end,
         ["NumberSequence"] = function(v) return serializeKeypoints(v.Keypoints, "NumberSequence") end,
-        ["NumberSequenceKeypoint"] = function(v) return string.format("NumberSequenceKeypoint.new(%s,%s,%s)", fmtNum(v.Time), fmtNum(v.Value), fmtNum(v.Envelope)) end,
+        ["NumberSequenceKeypoint"] = function(v)
+            return string.format("NumberSequenceKeypoint.new(%s,%s,%s)", fmtNum(v.Time), fmtNum(v.Value), fmtNum(v.Envelope))
+        end,
         ["Ray"] = function(v) return string.format("Ray.new(%s,%s)", Convert(v.Origin), Convert(v.Direction)) end,
-        ["Rect"] = function(v) return string.format("Rect.new(%s,%s,%s,%s)", fmtNum(v.Min.X), fmtNum(v.Min.Y), fmtNum(v.Max.X), fmtNum(v.Max.Y)) end,
-        ["TweenInfo"] = function(v) return string.format("TweenInfo.new(%s,%s,%s,%d,%s,%s)", fmtNum(v.Time), Convert(v.EasingStyle), Convert(v.EasingDirection), v.RepeatCount, tostring(v.Reverses), fmtNum(v.DelayTime)) end,
+        ["Rect"] = function(v)
+            return string.format("Rect.new(%s,%s,%s,%s)",
+                fmtNum(v.Min.X), fmtNum(v.Min.Y), fmtNum(v.Max.X), fmtNum(v.Max.Y))
+        end,
+        ["TweenInfo"] = function(v)
+            return string.format("TweenInfo.new(%s,%s,%s,%d,%s,%s)",
+                fmtNum(v.Time), Convert(v.EasingStyle), Convert(v.EasingDirection),
+                v.RepeatCount, tostring(v.Reverses), fmtNum(v.DelayTime))
+        end,
         ["UDim"] = function(v) return string.format("UDim.new(%s,%d)", fmtNum(v.Scale), v.Offset) end,
-        ["UDim2"] = function(v) return string.format("UDim2.new(%s,%d,%s,%d)", fmtNum(v.X.Scale), v.X.Offset, fmtNum(v.Y.Scale), v.Y.Offset) end,
+        ["UDim2"] = function(v)
+            return string.format("UDim2.new(%s,%d,%s,%d)",
+                fmtNum(v.X.Scale), v.X.Offset, fmtNum(v.Y.Scale), v.Y.Offset)
+        end,
         ["Vector2"] = function(v) return string.format("Vector2.new(%s,%s)", fmtNum(v.X), fmtNum(v.Y)) end,
         ["Vector3"] = function(v) return string.format("Vector3.new(%s,%s,%s)", fmtNum(v.X), fmtNum(v.Y), fmtNum(v.Z)) end,
-        ["RBXScriptSignal"] = function(v) return string.format("nil --[[ %s ]]", tostring(v)) end,
     }
 
     Convert = function(val, depth, seen)
@@ -512,7 +540,9 @@ do
             local isArr = n > 0
             if isArr then
                 for k in pairs(val) do
-                    if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then isArr = false; break end
+                    if type(k) ~= "number" or k < 1 or k > n or k % 1 ~= 0 then
+                        isArr = false; break
+                    end
                 end
             end
             local lines = {}
@@ -531,7 +561,10 @@ do
             return "{\n" .. table.concat(lines, ",\n") .. "\n" .. closePad .. "}"
         end
         local h = Serializers[t]
-        if h then local ok, r = pcall(h, val); if ok then return r end end
+        if h then
+            local ok, r = pcall(h, val)
+            if ok then return r end
+        end
         return string.format("nil --[[ unsupported %s ]]", t)
     end
 
@@ -540,14 +573,16 @@ do
 end
 Spectre.Modules.DataToCode = DataToCode
 
---══════════════ 7. CODEGEN (D) ══════════════
+--═══ 8. CODEGEN ═══
 local CodeGen = {}
 function CodeGen:BuildCallCode(remote, method, argsPacked, opts)
     opts = opts or {}
     local path = DataToCode.GetInstancePath(remote, opts.pathMode)
     local argList = {}
     local count = argsPacked and (argsPacked.n or #argsPacked) or 0
-    for i = 1, count do table.insert(argList, DataToCode.Convert(argsPacked[i])) end
+    for i = 1, count do
+        table.insert(argList, DataToCode.Convert(argsPacked[i]))
+    end
 
     local needsNilHelper = path:find("getNil%(") ~= nil
     for _, a in ipairs(argList) do
@@ -559,13 +594,12 @@ function CodeGen:BuildCallCode(remote, method, argsPacked, opts)
         header = "local function getNil(name, class)\n    for _, v in next, getnilinstances and getnilinstances() or {} do\n        if v.ClassName == class and v.Name == name then return v end\n    end\nend\n\n"
     end
 
-    -- [D.2] OnClientEvent = incoming, bukan metode panggilan
-    local isIncoming = opts.isIncoming == true or method == "OnClientEvent"
+    local isIncoming = opts.isIncoming == true or method == "OnClientEvent" or method == "OnClientInvoke"
     if isIncoming then
         local sig = (count > 0) and table.concat(argList, ", ") or "..."
         return header .. string.format(
-            "-- [INCOMING] %s:%s (tidak dapat dipanggil ulang dari klien)\n%s.OnClientEvent:Connect(function(%s)\n    print(%q, ...)\nend)",
-            path, tostring(method), path, sig, tostring(method))
+            "-- [INCOMING %s] %s:%s (tidak dapat dipanggil ulang dari klien)\n%s.OnClientEvent:Connect(function(%s)\n    print(%q, ...)\nend)",
+            tostring(method), path, tostring(method), path, sig, tostring(method))
     end
 
     local callLine
@@ -574,7 +608,6 @@ function CodeGen:BuildCallCode(remote, method, argsPacked, opts)
     elseif count == 1 and not argList[1]:find("\n") then
         callLine = string.format("%s:%s(%s)", path, method or "FireServer", argList[1])
     else
-        -- [D.1] table.pack/unpack mempertahankan nil di tengah/trailing
         callLine = string.format(
             "local args = table.pack(\n    %s\n)\n%s:%s(table.unpack(args, 1, args.n))",
             table.concat(argList, ",\n    "), path, method or "FireServer")
@@ -583,114 +616,7 @@ function CodeGen:BuildCallCode(remote, method, argsPacked, opts)
 end
 Spectre.Modules.CodeGen = CodeGen
 
---══════════════ 8. HYDROXIDE ══════════════
-local Hydroxide = {
-    ManagedHooks = {}, BlockedClosures = {}, IgnoredClosures = {},
-    BlockedArgs = {}, IgnoredArgs = {}, CallCounts = {},
-}
-do
-    Hydroxide.Closure = {
-        new = function(fn)
-            return {
-                Data = fn,
-                Name = (debug.info and debug.info(fn, "n")) or "anonymous",
-                IsLClosure = Exec.islclosure(fn),
-                Constants = Exec.getconstants and select(2, pcall(Exec.getconstants, fn)) or {},
-                Upvalues = Exec.getupvalues and select(2, pcall(Exec.getupvalues, fn)) or {},
-            }
-        end
-    }
-    function Hydroxide.CompareConstant(a, b)
-        if typeof(a) ~= typeof(b) then return false end
-        if type(a) == "string" and type(b) == "string" then return a:lower():find(b:lower(), 1, true) ~= nil end
-        return a == b
-    end
-    Hydroxide.CompareUpvalue = Hydroxide.CompareConstant
-
-    Hydroxide.Hook = {
-        clear = function()
-            for fn, orig in pairs(Hydroxide.ManagedHooks) do
-                if type(orig) == "function" and Exec.hookfunction then pcall(Exec.hookfunction, fn, orig) end
-                Hydroxide.ManagedHooks[fn] = nil
-            end
-        end,
-    }
-
-    function Hydroxide.ScanConstants(query)
-        local r = {}
-        if not (Exec.getgc and Exec.getconstants) then return r end
-        for _, obj in ipairs(Exec.getgc(false)) do
-            if type(obj) == "function" and Exec.islclosure(obj) and not Exec.isourclosure(obj) then
-                local ok, consts = pcall(Exec.getconstants, obj)
-                if ok and type(consts) == "table" then
-                    for idx, c in pairs(consts) do
-                        if Hydroxide.CompareConstant(c, query) then
-                            table.insert(r, { Closure = obj, Index = idx, Value = c })
-                        end
-                    end
-                end
-            end
-        end
-        return r
-    end
-
-    function Hydroxide.ScanUpvalues(query, deep)
-        local r = {}
-        if not (Exec.getgc and Exec.getupvalues) then return r end
-        for _, obj in ipairs(Exec.getgc(false)) do
-            if type(obj) == "function" and Exec.islclosure(obj) and not Exec.isourclosure(obj) then
-                local ok, upv = pcall(Exec.getupvalues, obj)
-                if ok and type(upv) == "table" then
-                    for idx, u in pairs(upv) do
-                        if Hydroxide.CompareUpvalue(u, query) then
-                            table.insert(r, { Closure = obj, Index = idx, Value = u })
-                        end
-                    end
-                end
-            end
-        end
-        return r
-    end
-
-    function Hydroxide.ScanClosures(query)
-        local r = {}
-        if not Exec.getgc then return r end
-        local q = tostring(query):lower()
-        for _, obj in ipairs(Exec.getgc(false)) do
-            if type(obj) == "function" and Exec.islclosure(obj) and not Exec.isourclosure(obj) then
-                local n = (debug.info and debug.info(obj, "n")) or ""
-                if n:lower():find(q, 1, true) then table.insert(r, Hydroxide.Closure.new(obj)) end
-            end
-        end
-        return r
-    end
-
-    function Hydroxide.ScanScripts(query)
-        local r = {}
-        local q = tostring(query):lower()
-        for _, inst in ipairs(game:GetDescendants()) do
-            if (inst:IsA("LocalScript") or inst:IsA("ModuleScript")) and inst.Name:lower():find(q, 1, true) then
-                table.insert(r, inst)
-            end
-        end
-        return r
-    end
-
-    function Hydroxide.ScanModules(query)
-        local r = {}
-        local q = tostring(query):lower()
-        local list = Exec.getloadedmodules and Exec.getloadedmodules() or {}
-        for _, m in ipairs(list) do
-            if typeof(m) == "Instance" and m.Name:lower():find(q, 1, true) then
-                table.insert(r, { Instance = m, Path = DataToCode.GetInstancePath(m) })
-            end
-        end
-        return r
-    end
-end
-Spectre.Modules.Hydroxide = Hydroxide
-
---══════════════ 9. SPY ENGINE ══════════════
+--═══ 9. SPY ENGINE ═══
 local SpyEngine = {
     ClientConns = {},
     InstalledBackendHooks = {},
@@ -707,7 +633,9 @@ local function evaluateCallFilters(remote, method, argsPacked)
         elseif f.field == "Arg1" and argsPacked.n >= 1 then targetVal = tostring(argsPacked[1]) end
         local matched = false
         if f.op == "eq" then matched = (targetVal == f.val)
-        elseif f.op == "contains" then matched = (targetVal:lower():find(tostring(f.val):lower(), 1, true) ~= nil) end
+        elseif f.op == "contains" then
+            matched = (targetVal:lower():find(tostring(f.val):lower(), 1, true) ~= nil)
+        end
         if matched then return f.action end
     end
     return nil
@@ -755,7 +683,6 @@ local function recordRemoteCall(remote, method, argsPacked, callingScript, retur
     end
     entry.Count += 1
 
-    -- [G.2] DoNotStackArgs: bandingkan method + arah + args
     if Spectre.State.DoNotStackArgs and #entry.Calls > 0 then
         local last = entry.Calls[#entry.Calls]
         local sameMeta = (last.Method == method) and (last.IsIncoming == (isIncoming == true))
@@ -781,7 +708,8 @@ local function recordRemoteCall(remote, method, argsPacked, callingScript, retur
     table.insert(entry.Calls, rec)
     if #entry.Calls > 100 then table.remove(entry.Calls, 1) end
 
-    Storage.QueueLog(string.format("[%s] %s (%s) args=%d", method, remote:GetFullName(), isIncoming and "IN" or "OUT", argsPacked.n))
+    Storage.QueueLog(string.format("[%s] %s (%s) args=%d",
+        method, remote:GetFullName(), isIncoming and "IN" or "OUT", argsPacked.n))
     Communicator.Fire("RemoteLogged", entry, rec)
 end
 
@@ -797,11 +725,9 @@ local function attachClientListeners(remote)
     end
 end
 
--- [G.3] OnClientInvoke advisory / hook opsional
 local function attachClientInvokeAdvisory(remote)
     if not remote:IsA("RemoteFunction") then return end
     if SpyEngine.ClientConns[remote] then return end
-
     if Exec.getcallbackvalue and Exec.setcallbackvalue then
         local ok, orig = pcall(Exec.getcallbackvalue, remote, "OnClientInvoke")
         if ok and type(orig) == "function" then
@@ -814,16 +740,15 @@ local function attachClientInvokeAdvisory(remote)
             if okSet then
                 table.insert(SpyEngine.CallbackHooks, { target = remote, orig = orig })
                 SpyEngine.ClientConns[remote] = true
+                return
             end
         end
-    else
-        local ok, cb = pcall(function() return remote.OnClientInvoke end)
-        if ok and cb ~= nil then
-            SpyEngine.ClientConns[remote] = true
-            Storage.QueueLog(string.format(
-                "[ADVISORY] %s memiliki OnClientInvoke (tidak di-hook).",
-                remote:GetFullName()))
-        end
+    end
+    local ok, cb = pcall(function() return remote.OnClientInvoke end)
+    if ok and cb ~= nil then
+        SpyEngine.ClientConns[remote] = true
+        Storage.QueueLog(string.format("[ADVISORY] %s memiliki OnClientInvoke (tidak di-hook).",
+            remote:GetFullName()))
     end
 end
 
@@ -838,7 +763,7 @@ function SpyEngine.InstallHooks()
     local verifiedBackend = "ClientEvent-Only"
     local installed = false
 
-    -- [E] Jalur 1: hookfunction
+    -- Jalur 1: hookfunction
     if type(Exec.hookfunction) == "function" then
         local okProbe, RE, URE, RF = pcall(function()
             return Instance.new("RemoteEvent"), Instance.new("UnreliableRemoteEvent"), Instance.new("RemoteFunction")
@@ -890,11 +815,14 @@ function SpyEngine.InstallHooks()
             wrapMethod(origUFire, "FireServer", "UnreliableRemoteEvent", false)
             wrapMethod(origInvoke, "InvokeServer", "RemoteFunction", true)
             pcall(function() RE:Destroy(); URE:Destroy(); RF:Destroy() end)
-            if installedCount > 0 then verifiedBackend = "HookFunction"; installed = true end
+            if installedCount > 0 then
+                verifiedBackend = "HookFunction"
+                installed = true
+            end
         end
     end
 
-    -- [E] Jalur 2: hookmetamethod — jalan JIKA jalur 1 gagal (bukan elseif)
+    -- Jalur 2: hookmetamethod (jalan jika jalur 1 gagal)
     if not installed and type(Exec.hookmetamethod) == "function" then
         local activeGuard = false
         local okNc, oldNc = pcall(function()
@@ -975,43 +903,8 @@ function Spectre.ExecuteCodeString(codeStr)
     return trampoline_call(fn)
 end
 
--- [C] FORWARD DECL UNTUK UI
-local ScreenGui, ActiveHighlight
-
---══════════════ 10. UNLOAD SEBELUM GUI (C) ══════════════
-function Spectre.Unload()
-    if not Spectre.Running then return end
-    Spectre.Running = false
-    Scheduler.Active = false
-
-    pcall(SpyEngine.CleanupHooks)
-    pcall(Hydroxide.Hook.clear)
-
-    for _, conn in ipairs(Spectre.Connections) do
-        pcall(function() conn:Disconnect() end)
-    end
-    table.clear(Spectre.Connections)
-
-    pcall(cleanupThreads)
-    pcall(Storage.SaveSettings)
-
-    if ScreenGui and ScreenGui.Parent then pcall(function() ScreenGui:Destroy() end) end
-    if ActiveHighlight and ActiveHighlight.Parent then pcall(function() ActiveHighlight:Destroy() end) end
-
-    table.clear(Spectre.Threads)
-    table.clear(Spectre.Logs)
-    table.clear(Spectre.LogOrder)
-    table.clear(Spectre.State.RateCounters)
-
-    if _ENV_ROOT.__SPECTRE_SPY_INSTANCE == Spectre then
-        _ENV_ROOT.__SPECTRE_SPY_INSTANCE = nil
-    end
-    print("[SPECTRE-SPY] Unloaded bersih.")
-end
-
---══════════════ 11. SECURITY AUDIT (F) ══════════════
+--═══ 10. SECURITY AUDIT ═══
 local SecurityAudit = { Report = {} }
-
 local SUSPICIOUS_REMOTE_PATTERNS = {
     { pattern = "admin", risk = "CRITICAL" }, { pattern = "give", risk = "HIGH" },
     { pattern = "addcash", risk = "HIGH" }, { pattern = "addmoney", risk = "HIGH" },
@@ -1023,9 +916,9 @@ local SUSPICIOUS_REMOTE_PATTERNS = {
     { pattern = "bypass", risk = "HIGH" },
 }
 local SUSPICIOUS_INSTANCE_NAMES = {
-    "vaccine", "virus", "infect", "backdoor", "ro-sync", "rosync", "guest_talking",
-    "welder", "anti-lag", "antilag", "spread", "fire", "snap", "d00m", "c00lkidd",
-    "hax", "exploit", "admin_panel_hidden", "serverside", "ss_exec"
+    "vaccine", "virus", "infect", "backdoor", "ro-sync", "rosync",
+    "guest_talking", "anti-lag", "antilag", "d00m", "c00lkidd",
+    "hax", "exploit", "serverside", "ss_exec",
 }
 
 function SecurityAudit.RunFullScan()
@@ -1043,22 +936,18 @@ function SecurityAudit.RunFullScan()
             local fn = inst:GetFullName()
             local ln = inst.Name:lower()
             local exposed, reason, risk = false, nil, "LOW"
-
             if inst:IsDescendantOf(game:GetService("ReplicatedStorage")) or inst:IsDescendantOf(Workspace) then
                 exposed = true
             end
             for _, pat in ipairs(SUSPICIOUS_REMOTE_PATTERNS) do
                 if ln:find(pat.pattern, 1, true) then
                     suspiciousCount += 1
-                    exposed = true
-                    risk = pat.risk
-                    reason = "Nama cocok pola mencurigakan: " .. pat.pattern
+                    exposed = true; risk = pat.risk
+                    reason = "Nama cocok pola: " .. pat.pattern
                     break
                 end
             end
-
-            local dbg = GetDebugId(inst)
-            local lg = Spectre.Logs[dbg]
+            local lg = Spectre.Logs[GetDebugId(inst)]
             if lg and lg.Count > 0 then
                 exposed = true
                 if not reason then
@@ -1066,7 +955,6 @@ function SecurityAudit.RunFullScan()
                     risk = "MEDIUM"
                 end
             end
-
             if exposed then
                 exposedRemotes += 1
                 if reason then
@@ -1109,50 +997,120 @@ function SecurityAudit.RunFullScan()
         TotalSurface = totalRemotes, ExposedSurface = exposedRemotes, SuspiciousSurface = suspiciousCount,
         Vulnerabilities = vulns, BackdoorFindings = backdoors, AffectedPaths = affectedList,
         LastScanTime = os.date("%H:%M:%S"),
-        Disclaimer = "Persentase = keterpaparan permukaan remote ke klien, BUKAN jaminan kerentanan. Validasi server tidak dapat diperiksa dari klien.",
+        Disclaimer = "Persentase = keterpaparan permukaan remote ke klien, BUKAN jaminan kerentanan.",
     }
     return SecurityAudit.Report
 end
 Spectre.Modules.SecurityAudit = SecurityAudit
 
---══════════════ 12. UI ══════════════
-local function getProtectedGuiParent()
+--═══ 11. FORWARD DECL UNTUK UI ═══
+local ScreenGui, ActiveHighlight
+
+--═══ 12. UNLOAD (SEBELUM GUI) ═══
+function Spectre.Unload()
+    if not Spectre.Running then return end
+    Spectre.Running = false
+    Scheduler.Active = false
+
+    pcall(SpyEngine.CleanupHooks)
+
+    for _, conn in ipairs(Spectre.Connections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(Spectre.Connections)
+
+    pcall(cleanupThreads)
+    pcall(Storage.SaveSettings)
+
+    if ScreenGui and ScreenGui.Parent then
+        pcall(function() ScreenGui:Destroy() end)
+    end
+    if ActiveHighlight and ActiveHighlight.Parent then
+        pcall(function() ActiveHighlight:Destroy() end)
+    end
+
+    table.clear(Spectre.Threads)
+    table.clear(Spectre.Logs)
+    table.clear(Spectre.LogOrder)
+    table.clear(Spectre.State.RateCounters)
+
+    if _ENV_ROOT.__SPECTRE_SPY_INSTANCE == Spectre then
+        _ENV_ROOT.__SPECTRE_SPY_INSTANCE = nil
+    end
+    print("[SPECTRE-SPY] Unloaded bersih.")
+end
+
+--═══ 13. GUI PARENT — MULTI-CANDIDATE (FIX UTAMA) ═══
+local function getGuiCandidates()
+    local list, seen = {}, {}
+    local function add(inst)
+        if typeof(inst) == "Instance" and not seen[inst] then
+            seen[inst] = true
+            table.insert(list, inst)
+        end
+    end
+
+    -- 1. gethui (executor)
     if Exec.gethui then
         local ok, hui = pcall(Exec.gethui)
-        if ok and typeof(hui) == "Instance" then return hui end
+        if ok and typeof(hui) == "Instance" then
+            if hui:IsA("ScreenGui") then
+                if hui.Parent then add(hui.Parent) end
+                add(hui)
+            else
+                add(hui)
+            end
+        end
     end
-    local okCG, cg = pcall(function() return CoreGui end)
-    if okCG and typeof(cg) == "Instance" then return cg end
-    if LP then return LP:FindFirstChildOfClass("PlayerGui") or LP:WaitForChild("PlayerGui", 5) end
-    return nil
+    -- 2. CoreGui
+    if typeof(CoreGui) == "Instance" then add(CoreGui) end
+    -- 3. PlayerGui
+    if LP then
+        local pg = LP:FindFirstChildOfClass("PlayerGui")
+        if not pg then
+            local ok, p = pcall(function() return LP:WaitForChild("PlayerGui", 5) end)
+            if ok then pg = p end
+        end
+        if pg then add(pg) end
+    end
+    return list
 end
 
-local guiParent = getProtectedGuiParent()
-if not guiParent then
-    warn("[SPECTRE-SPY] GUI parent tidak ditemukan; Unload dijalankan.")
+local candidates = getGuiCandidates()
+if #candidates == 0 then
+    warn("[SPECTRE-SPY] Tidak ada GUI parent. Unload.")
     Spectre.Unload()
     return Spectre
 end
 
-local existingGui = guiParent:FindFirstChild("SpectreSpy_UI")
-if existingGui then pcall(function() existingGui:Destroy() end) end
+for _, parent in ipairs(candidates) do
+    local existing = parent:FindFirstChild("SpectreSpy_UI")
+    if existing then pcall(function() existing:Destroy() end) end
 
-ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "SpectreSpy_UI"
-ScreenGui.ResetOnSpawn = false
-ScreenGui.IgnoreGuiInset = true
-ScreenGui.DisplayOrder = 999999
-ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+    local gui = Instance.new("ScreenGui")
+    gui.Name = "SpectreSpy_UI"
+    gui.ResetOnSpawn = false
+    gui.IgnoreGuiInset = true
+    gui.DisplayOrder = 999999
+    gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
 
-local okParent = pcall(function() ScreenGui.Parent = guiParent end)
-if not okParent or not ScreenGui.Parent then
-    pcall(function() ScreenGui:Destroy() end)
-    warn("[SPECTRE-SPY] Gagal memasang GUI; Unload dijalankan.")
+    local ok = pcall(function() gui.Parent = parent end)
+    if ok and gui.Parent == parent then
+        ScreenGui = gui
+        print("[SPECTRE-SPY] GUI dipasang di: " .. parent:GetFullName())
+        break
+    else
+        pcall(function() gui:Destroy() end)
+    end
+end
+
+if not ScreenGui then
+    warn("[SPECTRE-SPY] Semua parent GUI gagal. Unload.")
     Spectre.Unload()
     return Spectre
 end
 
--- Toast
+--═══ 14. UI BUILD ═══
 local ToastHolder = Instance.new("Frame")
 ToastHolder.Size = UDim2.new(0, 260, 0, 220)
 ToastHolder.Position = UDim2.new(1, -276, 1, -236)
@@ -1168,7 +1126,9 @@ local function SonnerNotify(t1, t2)
     local c = Instance.new("Frame")
     c.Size = UDim2.new(1, 0, 0, 48)
     c.BackgroundColor3 = Color3.fromRGB(24, 22, 34)
-    c.BorderSizePixel = 0; c.ZIndex = 101; c.Parent = ToastHolder
+    c.BorderSizePixel = 0
+    c.ZIndex = 101
+    c.Parent = ToastHolder
     Instance.new("UICorner", c).CornerRadius = UDim.new(0, 8)
     local st = Instance.new("UIStroke", c)
     st.Color = Color3.fromRGB(115, 85, 190); st.Thickness = 1
@@ -1176,27 +1136,28 @@ local function SonnerNotify(t1, t2)
     a.Size = UDim2.new(1, -16, 0, 18); a.Position = UDim2.new(0, 8, 0, 4)
     a.BackgroundTransparency = 1; a.Text = tostring(t1)
     a.TextColor3 = Color3.fromRGB(215, 190, 255)
-    a.Font = Enum.Font.GothamBold; a.TextSize = 12; a.TextXAlignment = Enum.TextXAlignment.Left
+    a.Font = Enum.Font.GothamBold; a.TextSize = 12
+    a.TextXAlignment = Enum.TextXAlignment.Left
     a.ZIndex = 102; a.Parent = c
     local b = Instance.new("TextLabel")
     b.Size = UDim2.new(1, -16, 0, 18); b.Position = UDim2.new(0, 8, 0, 23)
     b.BackgroundTransparency = 1; b.Text = tostring(t2)
     b.TextColor3 = Color3.fromRGB(185, 180, 200)
-    b.Font = Enum.Font.Gotham; b.TextSize = 11; b.TextXAlignment = Enum.TextXAlignment.Left
-    b.TextTruncate = Enum.TextTruncate.AtEnd; b.ZIndex = 102; b.Parent = c
+    b.Font = Enum.Font.Gotham; b.TextSize = 11
+    b.TextXAlignment = Enum.TextXAlignment.Left
+    b.TextTruncate = Enum.TextTruncate.AtEnd
+    b.ZIndex = 102; b.Parent = c
     Scheduler.Delay(3.0, function()
         if c and c.Parent then pcall(function() c:Destroy() end) end
     end)
 end
 
--- [FIX #10] Highlight di Workspace
 ActiveHighlight = Instance.new("Highlight")
 ActiveHighlight.FillColor = Color3.fromRGB(160, 100, 255)
 ActiveHighlight.OutlineColor = Color3.fromRGB(255, 255, 255)
 ActiveHighlight.FillTransparency = 0.5
 ActiveHighlight.Parent = Workspace
 
--- [FIX #1] Forward decl
 local Pages, TabButtons = {}, {}
 
 local vp = (Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize) or Vector2.new(1024, 768)
@@ -1207,7 +1168,8 @@ local MainFrame = Instance.new("Frame")
 MainFrame.Size = UDim2.new(0, initW, 0, initH)
 MainFrame.Position = UDim2.new(0.5, -math.floor(initW / 2), 0.5, -math.floor(initH / 2))
 MainFrame.BackgroundColor3 = Color3.fromRGB(18, 17, 26)
-MainFrame.BorderSizePixel = 0; MainFrame.Active = true; MainFrame.ZIndex = 10
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true; MainFrame.ZIndex = 10
 MainFrame.Parent = ScreenGui
 Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 10)
 local ms = Instance.new("UIStroke", MainFrame)
@@ -1226,8 +1188,8 @@ BrandLbl.BackgroundTransparency = 1
 BrandLbl.Text = "SPECTRE-SPY  |  Backend: " .. Spectre.State.SelectedBackend
 BrandLbl.TextColor3 = Color3.fromRGB(220, 195, 255)
 BrandLbl.Font = Enum.Font.GothamBold; BrandLbl.TextSize = 13
-BrandLbl.TextXAlignment = Enum.TextXAlignment.Left; BrandLbl.ZIndex = 12
-BrandLbl.Parent = TopBar
+BrandLbl.TextXAlignment = Enum.TextXAlignment.Left
+BrandLbl.ZIndex = 12; BrandLbl.Parent = TopBar
 
 local PctBadge = Instance.new("TextButton")
 PctBadge.Size = UDim2.new(0, 130, 0, 22); PctBadge.Position = UDim2.new(0, 240, 0, 7)
@@ -1282,10 +1244,12 @@ do
         if inp.UserInputType == Enum.UserInputType.MouseMovement or inp.UserInputType == Enum.UserInputType.Touch then
             if dragging and dragStart then
                 local d = inp.Position - dragStart
-                MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
+                MainFrame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                    startPos.Y.Scale, startPos.Y.Offset + d.Y)
             elseif resizing and resStart then
                 local d = inp.Position - resStart
-                MainFrame.Size = UDim2.new(0, math.max(420, startSize.X.Offset + d.X), 0, math.max(280, startSize.Y.Offset + d.Y))
+                MainFrame.Size = UDim2.new(0, math.max(420, startSize.X.Offset + d.X),
+                    0, math.max(280, startSize.Y.Offset + d.Y))
             end
         end
     end)
@@ -1294,7 +1258,8 @@ do
             dragging = false; resizing = false
         end
     end)
-    table.insert(Spectre.Connections, c1); table.insert(Spectre.Connections, c2)
+    table.insert(Spectre.Connections, c1)
+    table.insert(Spectre.Connections, c2)
 end
 
 local TabBar = Instance.new("Frame")
@@ -1312,12 +1277,12 @@ local function createTab(name)
     b.Size = UDim2.new(0, 88, 1, 0)
     b.BackgroundColor3 = Color3.fromRGB(32, 28, 46)
     b.Text = name; b.TextColor3 = Color3.fromRGB(210, 200, 230)
-    b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.BorderSizePixel = 0
-    b.ZIndex = 12; b.Parent = TabBar
+    b.Font = Enum.Font.GothamBold; b.TextSize = 11
+    b.BorderSizePixel = 0; b.ZIndex = 12; b.Parent = TabBar
     Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
     local p = Instance.new("Frame")
-    p.Size = UDim2.new(1, 0, 1, 0); p.BackgroundTransparency = 1
-    p.Visible = false; p.ZIndex = 11; p.Parent = ContentArea
+    p.Size = UDim2.new(1, 0, 1, 0)
+    p.BackgroundTransparency = 1; p.Visible = false; p.ZIndex = 11; p.Parent = ContentArea
     Pages[name] = p; TabButtons[name] = b
     b.Activated:Connect(function()
         for k, pg in pairs(Pages) do pg.Visible = (k == name) end
@@ -1336,7 +1301,7 @@ local SettingsPage = createTab("Settings")
 Pages["Remote Spy"].Visible = true
 TabButtons["Remote Spy"].BackgroundColor3 = Color3.fromRGB(95, 65, 165)
 
---══════════════ PAGE 1: REMOTE SPY ══════════════
+--═══ PAGE 1: REMOTE SPY ═══
 local RemoteList = Instance.new("ScrollingFrame")
 RemoteList.Size = UDim2.new(0.36, -4, 1, 0)
 RemoteList.BackgroundColor3 = Color3.fromRGB(24, 22, 34)
@@ -1379,14 +1344,20 @@ ActionGrid.BackgroundTransparency = 1; ActionGrid.ZIndex = 13; ActionGrid.Parent
 local AGL = Instance.new("UIGridLayout", ActionGrid)
 AGL.CellSize = UDim2.new(0.24, 0, 0, 21); AGL.CellPadding = UDim2.new(0.013, 0, 0, 4)
 
+-- [G3] FORWARD DECLARE RemoteButtons SEBELUM callback manapun
+local RemoteButtons = {}
+
 local function addActionBtn(label, cb)
     local b = Instance.new("TextButton")
     b.BackgroundColor3 = Color3.fromRGB(45, 38, 68)
     b.Text = label; b.TextColor3 = Color3.fromRGB(235, 230, 250)
-    b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.BorderSizePixel = 0
-    b.ZIndex = 14; b.Parent = ActionGrid
+    b.Font = Enum.Font.GothamBold; b.TextSize = 10
+    b.BorderSizePixel = 0; b.ZIndex = 14; b.Parent = ActionGrid
     Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
-    b.Activated:Connect(function() pcall(cb, b) end)
+    -- [G2] hanya connect jika cb function
+    if type(cb) == "function" then
+        b.Activated:Connect(function() pcall(cb, b) end)
+    end
     return b
 end
 
@@ -1395,7 +1366,10 @@ addActionBtn("Copy Code", function()
 end)
 addActionBtn("Copy Path", function()
     local e = Spectre.State.SelectedRemote
-    if e and Exec.setclipboard then Exec.setclipboard(DataToCode.GetInstancePath(e.Remote)); SonnerNotify("Clipboard", "Path disalin!") end
+    if e and Exec.setclipboard then
+        Exec.setclipboard(DataToCode.GetInstancePath(e.Remote))
+        SonnerNotify("Clipboard", "Path disalin!")
+    end
 end)
 addActionBtn("Run Code", function()
     local ok, err = Spectre.ExecuteCodeString(CodeBox.Text)
@@ -1434,16 +1408,19 @@ addActionBtn(Spectre.State.LogClientEvents and "Client: ON" or "Client: OFF", fu
     Spectre.State.LogClientEvents = not Spectre.State.LogClientEvents
     b.Text = Spectre.State.LogClientEvents and "Client: ON" or "Client: OFF"
 end)
+
 local clearLogsBtn = addActionBtn("Clear Logs", nil)
 clearLogsBtn.Activated:Connect(function()
     table.clear(Spectre.Logs); table.clear(Spectre.LogOrder)
-    for _, ch in ipairs(RemoteList:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
-    -- [G.1] kosongkan RemoteButtons
+    for _, ch in ipairs(RemoteList:GetChildren()) do
+        if ch:IsA("TextButton") then ch:Destroy() end
+    end
     table.clear(RemoteButtons)
     Spectre.State.SelectedRemote = nil
     Spectre.State.SelectedCall = nil
     CodeBox.Text = "-- Logs dibersihkan."
 end)
+
 addActionBtn("Highlight", function()
     local e = Spectre.State.SelectedRemote
     if e and e.Remote then
@@ -1457,14 +1434,14 @@ addActionBtn("Highlight", function()
     end
 end)
 
-local RemoteButtons = {}
 local function updateRemoteSidebar(entry, latestCall)
     if not Spectre.Running then return end
     local btn = RemoteButtons[entry.Key]
     if not btn or not btn.Parent then
         btn = Instance.new("TextButton")
         btn.Size = UDim2.new(1, -6, 0, 32)
-        btn.BackgroundColor3 = entry.ClassName == "RemoteFunction" and Color3.fromRGB(55, 42, 85) or Color3.fromRGB(36, 46, 72)
+        btn.BackgroundColor3 = entry.ClassName == "RemoteFunction"
+            and Color3.fromRGB(55, 42, 85) or Color3.fromRGB(36, 46, 72)
         btn.TextColor3 = Color3.fromRGB(240, 240, 255)
         btn.Font = Enum.Font.Gotham; btn.TextSize = 11
         btn.TextXAlignment = Enum.TextXAlignment.Left
@@ -1476,7 +1453,8 @@ local function updateRemoteSidebar(entry, latestCall)
             local call = entry.Calls[#entry.Calls]
             Spectre.State.SelectedCall = call
             if call then
-                CodeBox.Text = CodeGen:BuildCallCode(entry.Remote, call.Method, call.Args, { isIncoming = call.IsIncoming })
+                CodeBox.Text = CodeGen:BuildCallCode(entry.Remote, call.Method, call.Args,
+                    { isIncoming = call.IsIncoming })
             end
         end)
         RemoteButtons[entry.Key] = btn
@@ -1484,13 +1462,16 @@ local function updateRemoteSidebar(entry, latestCall)
     btn.Text = string.format("[%d] %s", entry.Count, entry.Name)
     if Spectre.State.SelectedRemote == entry and latestCall then
         Spectre.State.SelectedCall = latestCall
-        CodeBox.Text = CodeGen:BuildCallCode(entry.Remote, latestCall.Method, latestCall.Args, { isIncoming = latestCall.IsIncoming })
+        CodeBox.Text = CodeGen:BuildCallCode(entry.Remote, latestCall.Method, latestCall.Args,
+            { isIncoming = latestCall.IsIncoming })
     end
 end
 
-Communicator.Connect("RemoteLogged", function(entry, callRecord) updateRemoteSidebar(entry, callRecord) end)
+Communicator.Connect("RemoteLogged", function(entry, rec) updateRemoteSidebar(entry, rec) end)
 Communicator.Connect("RemoteEvicted", function(k)
-    local b = RemoteButtons[k]; if b and b.Parent then b:Destroy() end; RemoteButtons[k] = nil
+    local b = RemoteButtons[k]
+    if b and b.Parent then b:Destroy() end
+    RemoteButtons[k] = nil
 end)
 Communicator.Connect("BackendChanged", function(backend)
     if BrandLbl and BrandLbl.Parent then
@@ -1498,14 +1479,15 @@ Communicator.Connect("BackendChanged", function(backend)
     end
 end)
 
---══════════════ PAGE 2: AUDIT ══════════════
+--═══ PAGE 2: AUDIT ═══
 local RefreshAuditUI
 do
     local SC = Instance.new("Frame")
     SC.Size = UDim2.new(1, 0, 0, 72); SC.BackgroundColor3 = Color3.fromRGB(26, 23, 38)
     SC.BorderSizePixel = 0; SC.ZIndex = 12; SC.Parent = AuditPage
     Instance.new("UICorner", SC).CornerRadius = UDim.new(0, 8)
-    local ss = Instance.new("UIStroke", SC); ss.Color = Color3.fromRGB(110, 75, 175); ss.Thickness = 1
+    local ss = Instance.new("UIStroke", SC)
+    ss.Color = Color3.fromRGB(110, 75, 175); ss.Thickness = 1
 
     local PT = Instance.new("TextLabel")
     PT.Size = UDim2.new(0.68, -12, 0, 22); PT.Position = UDim2.new(0, 10, 0, 6)
@@ -1558,7 +1540,8 @@ do
     local AList = Instance.new("ScrollingFrame")
     AList.Size = UDim2.new(1, 0, 1, -108); AList.Position = UDim2.new(0, 0, 0, 108)
     AList.BackgroundColor3 = Color3.fromRGB(20, 18, 30); AList.BorderSizePixel = 0
-    AList.ScrollBarThickness = 4; AList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    AList.ScrollBarThickness = 4
+    AList.AutomaticCanvasSize = Enum.AutomaticSize.Y
     AList.CanvasSize = UDim2.new(0, 0, 0, 0); AList.ZIndex = 12; AList.Parent = AuditPage
     Instance.new("UICorner", AList).CornerRadius = UDim.new(0, 8)
     local ALL = Instance.new("UIListLayout", AList); ALL.Padding = UDim.new(0, 5)
@@ -1577,7 +1560,8 @@ do
                 table.insert(rows, {
                     badge = "[" .. v.Risk .. "]",
                     color = v.Risk == "CRITICAL" and Color3.fromRGB(165, 45, 65)
-                        or (v.Risk == "HIGH" and Color3.fromRGB(175, 95, 40) or Color3.fromRGB(65, 85, 145)),
+                        or (v.Risk == "HIGH" and Color3.fromRGB(175, 95, 40)
+                        or Color3.fromRGB(65, 85, 145)),
                     title = string.format("%s (%s) — %s", v.Name, v.ClassName, v.Path),
                     desc = v.Reason, copy = v.Path,
                 })
@@ -1593,18 +1577,20 @@ do
         end
         if #rows == 0 then
             local empty = Instance.new("TextButton")
-            empty.Size = UDim2.new(1, -8, 0, 34); empty.BackgroundColor3 = Color3.fromRGB(30, 28, 44)
+            empty.Size = UDim2.new(1, -8, 0, 34)
+            empty.BackgroundColor3 = Color3.fromRGB(30, 28, 44)
             empty.Text = "  Tidak ada temuan (" .. (rep.LastScanTime or "belum scan") .. ")"
             empty.TextColor3 = Color3.fromRGB(170, 170, 195)
             empty.Font = Enum.Font.Gotham; empty.TextSize = 11
-            empty.TextXAlignment = Enum.TextXAlignment.Left; empty.BorderSizePixel = 0
-            empty.ZIndex = 13; empty.Parent = AList
+            empty.TextXAlignment = Enum.TextXAlignment.Left
+            empty.BorderSizePixel = 0; empty.ZIndex = 13; empty.Parent = AList
             Instance.new("UICorner", empty).CornerRadius = UDim.new(0, 6)
             return
         end
         for _, r in ipairs(rows) do
             local it = Instance.new("TextButton")
-            it.Size = UDim2.new(1, -8, 0, 44); it.BackgroundColor3 = Color3.fromRGB(30, 27, 44)
+            it.Size = UDim2.new(1, -8, 0, 44)
+            it.BackgroundColor3 = Color3.fromRGB(30, 27, 44)
             it.Text = ""; it.BorderSizePixel = 0; it.ZIndex = 13; it.Parent = AList
             Instance.new("UICorner", it).CornerRadius = UDim.new(0, 6)
             local tag = Instance.new("TextLabel")
@@ -1626,7 +1612,9 @@ do
             dl.TextSize = 10; dl.TextXAlignment = Enum.TextXAlignment.Left
             dl.TextTruncate = Enum.TextTruncate.AtEnd; dl.ZIndex = 14; dl.Parent = it
             it.Activated:Connect(function()
-                if Exec.setclipboard then Exec.setclipboard(r.copy); SonnerNotify("Path Disalin", r.copy) end
+                if Exec.setclipboard then
+                    Exec.setclipboard(r.copy); SonnerNotify("Path Disalin", r.copy)
+                end
             end)
         end
     end
@@ -1634,16 +1622,18 @@ do
     local function makeSub(key, lbl)
         local b = Instance.new("TextButton")
         b.Size = UDim2.new(0.5, -3, 1, 0)
-        b.BackgroundColor3 = (currentView == key) and Color3.fromRGB(85, 60, 150) or Color3.fromRGB(32, 28, 46)
+        b.BackgroundColor3 = (currentView == key)
+            and Color3.fromRGB(85, 60, 150) or Color3.fromRGB(32, 28, 46)
         b.Text = lbl; b.TextColor3 = Color3.new(1, 1, 1)
-        b.Font = Enum.Font.GothamBold; b.TextSize = 10; b.BorderSizePixel = 0
-        b.ZIndex = 13; b.Parent = SubRow
+        b.Font = Enum.Font.GothamBold; b.TextSize = 10
+        b.BorderSizePixel = 0; b.ZIndex = 13; b.Parent = SubRow
         Instance.new("UICorner", b).CornerRadius = UDim.new(0, 5)
         subBtns[key] = b
         b.Activated:Connect(function()
             currentView = key
             for k, bt in pairs(subBtns) do
-                bt.BackgroundColor3 = (k == key) and Color3.fromRGB(85, 60, 150) or Color3.fromRGB(32, 28, 46)
+                bt.BackgroundColor3 = (k == key)
+                    and Color3.fromRGB(85, 60, 150) or Color3.fromRGB(32, 28, 46)
             end
             renderItems()
         end)
@@ -1660,8 +1650,8 @@ do
         Sub.Text = string.format("Vuln pola: %d | Mencurigakan: %d%% | Terdampak: %d | Scan: %s",
             #(rep.Vulnerabilities or {}), rep.SuspiciousPercent or 0,
             #(rep.AffectedPaths or {}), rep.LastScanTime or "-")
-        Fill.Size = UDim2.new((rep.ExposurePercent or 0) / 100, 0, 1, 0)
         local pct = rep.ExposurePercent or 0
+        Fill.Size = UDim2.new(pct / 100, 0, 1, 0)
         if pct >= 60 then Fill.BackgroundColor3 = Color3.fromRGB(235, 75, 85)
         elseif pct >= 30 then Fill.BackgroundColor3 = Color3.fromRGB(240, 175, 65)
         else Fill.BackgroundColor3 = Color3.fromRGB(85, 205, 135) end
@@ -1674,12 +1664,14 @@ do
         RefreshAuditUI()
         SonnerNotify("Audit", "Scan selesai: " .. (SecurityAudit.Report.ExposurePercent or 0) .. "% terekspos")
     end)
+
     CB.Activated:Connect(function()
         local rep = SecurityAudit.Report
         local out = {
             "=== SPECTRE-SPY AUDIT REPORT ===",
             "Disclaimer: " .. (rep.Disclaimer or ""),
-            string.format("Exposure: %d%% (%d/%d)", rep.ExposurePercent or 0, rep.ExposedSurface or 0, rep.TotalSurface or 0),
+            string.format("Exposure: %d%% (%d/%d)",
+                rep.ExposurePercent or 0, rep.ExposedSurface or 0, rep.TotalSurface or 0),
             string.format("Suspicious: %d%%", rep.SuspiciousPercent or 0),
             string.format("Waktu: %s", rep.LastScanTime or "-"),
             "", "--- VULNS ---"
@@ -1694,14 +1686,15 @@ do
     end)
 end
 
---══════════════ PAGE 3: BROWSER ══════════════
+--═══ PAGE 3: BROWSER ═══
 do
     local SB = Instance.new("TextBox")
-    SB.Size = UDim2.new(0.65, -6, 0, 28); SB.BackgroundColor3 = Color3.fromRGB(28, 26, 40)
+    SB.Size = UDim2.new(0.65, -6, 0, 28)
+    SB.BackgroundColor3 = Color3.fromRGB(28, 26, 40)
     SB.PlaceholderText = "Cari Remote/Constant/Upvalue/Closure..."
     SB.Text = ""; SB.TextColor3 = Color3.new(1, 1, 1)
-    SB.Font = Enum.Font.Gotham; SB.TextSize = 11; SB.BorderSizePixel = 0
-    SB.ZIndex = 12; SB.Parent = BrowserPage
+    SB.Font = Enum.Font.Gotham; SB.TextSize = 11
+    SB.BorderSizePixel = 0; SB.ZIndex = 12; SB.Parent = BrowserPage
     Instance.new("UICorner", SB).CornerRadius = UDim.new(0, 6)
 
     local SMB = Instance.new("TextButton")
@@ -1717,58 +1710,43 @@ do
     local RS = Instance.new("ScrollingFrame")
     RS.Size = UDim2.new(1, 0, 1, -34); RS.Position = UDim2.new(0, 0, 0, 34)
     RS.BackgroundColor3 = Color3.fromRGB(22, 20, 32); RS.BorderSizePixel = 0
-    RS.AutomaticCanvasSize = Enum.AutomaticSize.Y; RS.CanvasSize = UDim2.new(0, 0, 0, 0)
-    RS.ZIndex = 12; RS.Parent = BrowserPage
+    RS.AutomaticCanvasSize = Enum.AutomaticSize.Y
+    RS.CanvasSize = UDim2.new(0, 0, 0, 0); RS.ZIndex = 12; RS.Parent = BrowserPage
     Instance.new("UICorner", RS).CornerRadius = UDim.new(0, 8)
     Instance.new("UIListLayout", RS).Padding = UDim.new(0, 4)
 
     local function run()
-        for _, ch in ipairs(RS:GetChildren()) do if ch:IsA("TextButton") then ch:Destroy() end end
-        local q = SB.Text; local m = modes[modeIdx]; local items = {}
+        for _, ch in ipairs(RS:GetChildren()) do
+            if ch:IsA("TextButton") then ch:Destroy() end
+        end
+        local q = SB.Text
+        local m = modes[modeIdx]
+        local items = {}
         if m == "Remotes" then
             for _, inst in ipairs(game:GetDescendants()) do
-                if (inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("UnreliableRemoteEvent")) then
+                if inst:IsA("RemoteEvent") or inst:IsA("RemoteFunction") or inst:IsA("UnreliableRemoteEvent") then
                     if q == "" or inst.Name:lower():find(q:lower(), 1, true) then
-                        table.insert(items, { label = "[Remote] " .. inst:GetFullName(), copy = DataToCode.GetInstancePath(inst) })
+                        table.insert(items, {
+                            label = "[Remote] " .. inst:GetFullName(),
+                            copy = DataToCode.GetInstancePath(inst),
+                        })
                     end
                 end
-                if #items >= 80 then break end
-            end
-        elseif m == "Constants" and q ~= "" then
-            for _, c in ipairs(Hydroxide.ScanConstants(q)) do
-                table.insert(items, { label = "[Const #" .. c.Index .. "] " .. tostring(c.Value), copy = DataToCode.Convert(c.Value) })
-                if #items >= 80 then break end
-            end
-        elseif m == "Upvalues" and q ~= "" then
-            for _, u in ipairs(Hydroxide.ScanUpvalues(q, true)) do
-                table.insert(items, { label = "[Upval #" .. u.Index .. "] " .. tostring(u.Value), copy = DataToCode.Convert(u.Value) })
-                if #items >= 80 then break end
-            end
-        elseif m == "Closures" and q ~= "" then
-            for _, cl in ipairs(Hydroxide.ScanClosures(q)) do
-                table.insert(items, { label = "[Closure] " .. cl.Name, copy = cl.Name })
-                if #items >= 80 then break end
-            end
-        elseif m == "Scripts" then
-            for _, sc in ipairs(Hydroxide.ScanScripts(q)) do
-                table.insert(items, { label = "[Script] " .. sc:GetFullName(), copy = DataToCode.GetInstancePath(sc) })
-                if #items >= 80 then break end
-            end
-        elseif m == "Modules" then
-            for _, md in ipairs(Hydroxide.ScanModules(q)) do
-                table.insert(items, { label = "[Module] " .. md.Path, copy = md.Path })
                 if #items >= 80 then break end
             end
         end
         for _, it in ipairs(items) do
             local row = Instance.new("TextButton")
-            row.Size = UDim2.new(1, -6, 0, 26); row.BackgroundColor3 = Color3.fromRGB(34, 31, 48)
+            row.Size = UDim2.new(1, -6, 0, 26)
+            row.BackgroundColor3 = Color3.fromRGB(34, 31, 48)
             row.Text = "  " .. it.label; row.TextColor3 = Color3.fromRGB(225, 220, 245)
             row.Font = Enum.Font.Code; row.TextSize = 10
-            row.TextXAlignment = Enum.TextXAlignment.Left; row.BorderSizePixel = 0
-            row.ZIndex = 13; row.Parent = RS
+            row.TextXAlignment = Enum.TextXAlignment.Left
+            row.BorderSizePixel = 0; row.ZIndex = 13; row.Parent = RS
             row.Activated:Connect(function()
-                if Exec.setclipboard then Exec.setclipboard(it.copy); SonnerNotify("Copied", it.copy) end
+                if Exec.setclipboard then
+                    Exec.setclipboard(it.copy); SonnerNotify("Copied", it.copy)
+                end
             end)
         end
     end
@@ -1780,15 +1758,15 @@ do
     SB.FocusLost:Connect(run)
 end
 
---══════════════ PAGE 4: HYDROXIDE ══════════════
+--═══ PAGE 4: HYDROXIDE ═══
 do
     local DB = Instance.new("TextBox")
     DB.Size = UDim2.new(1, 0, 1, 0); DB.BackgroundColor3 = Color3.fromRGB(20, 18, 30)
     DB.TextColor3 = Color3.fromRGB(185, 225, 255); DB.Font = Enum.Font.Code
     DB.TextSize = 11; DB.TextXAlignment = Enum.TextXAlignment.Left
     DB.TextYAlignment = Enum.TextYAlignment.Top; DB.MultiLine = true
-    DB.TextEditable = false; DB.ClearTextOnFocus = false; DB.ZIndex = 12
-    DB.Parent = HydroxidePage
+    DB.TextEditable = false; DB.ClearTextOnFocus = false
+    DB.ZIndex = 12; DB.Parent = HydroxidePage
     Instance.new("UICorner", DB).CornerRadius = UDim.new(0, 8)
     local lines = { "=== EXECUTOR CAPABILITY MATRIX ===" }
     for k, ok in pairs(Exec.Capabilities) do
@@ -1797,14 +1775,16 @@ do
     table.sort(lines); DB.Text = table.concat(lines, "\n")
 end
 
---══════════════ PAGE 5: SETTINGS (G.4) ══════════════
+--═══ PAGE 5: SETTINGS ═══
 do
     local L = Instance.new("UIListLayout", SettingsPage); L.Padding = UDim.new(0, 8)
     local function mk(text, cb)
         local b = Instance.new("TextButton")
-        b.Size = UDim2.new(1, 0, 0, 32); b.BackgroundColor3 = Color3.fromRGB(38, 34, 56)
-        b.Text = text; b.TextColor3 = Color3.new(1, 1, 1); b.Font = Enum.Font.GothamBold
-        b.TextSize = 12; b.BorderSizePixel = 0; b.ZIndex = 12; b.Parent = SettingsPage
+        b.Size = UDim2.new(1, 0, 0, 32)
+        b.BackgroundColor3 = Color3.fromRGB(38, 34, 56)
+        b.Text = text; b.TextColor3 = Color3.new(1, 1, 1)
+        b.Font = Enum.Font.GothamBold; b.TextSize = 12
+        b.BorderSizePixel = 0; b.ZIndex = 12; b.Parent = SettingsPage
         Instance.new("UICorner", b).CornerRadius = UDim.new(0, 6)
         b.Activated:Connect(function() cb(b) end)
         return b
@@ -1843,30 +1823,31 @@ do
         SonnerNotify("Settings", Storage.LoadSettings() and "Dimuat" or "Gagal/tidak ada")
     end)
 
-    -- [G.4] TextBox untuk queue_on_teleport
     local TpInput = Instance.new("TextBox")
-    TpInput.Size = UDim2.new(1, 0, 0, 32); TpInput.BackgroundColor3 = Color3.fromRGB(28, 26, 40)
+    TpInput.Size = UDim2.new(1, 0, 0, 32)
+    TpInput.BackgroundColor3 = Color3.fromRGB(28, 26, 40)
     TpInput.PlaceholderText = "URL/source script untuk queue_on_teleport..."
-    TpInput.Text = ""; TpInput.TextColor3 = Color3.new(1, 1, 1); TpInput.Font = Enum.Font.Code
-    TpInput.TextSize = 10; TpInput.BorderSizePixel = 0; TpInput.ZIndex = 12; TpInput.Parent = SettingsPage
+    TpInput.Text = ""; TpInput.TextColor3 = Color3.new(1, 1, 1)
+    TpInput.Font = Enum.Font.Code; TpInput.TextSize = 10
+    TpInput.BorderSizePixel = 0; TpInput.ZIndex = 12; TpInput.Parent = SettingsPage
     Instance.new("UICorner", TpInput).CornerRadius = UDim.new(0, 6)
 
     mk("Queue Script untuk Teleport", function()
         local url = TpInput.Text
         if not url or url == "" then
-            SonnerNotify("Persistence", "Isi URL/script di kotak input terlebih dahulu.")
+            SonnerNotify("Persistence", "Isi URL/script terlebih dahulu.")
             return
         end
         if Exec.queue_on_teleport then
             local ok = pcall(Exec.queue_on_teleport, url)
-            SonnerNotify("Persistence", ok and "queue_on_teleport dijadwalkan" or "Gagal mengantrekan")
+            SonnerNotify("Persistence", ok and "Dijadwalkan" or "Gagal mengantrekan")
         else
             SonnerNotify("Persistence", "Executor tidak mendukung queue_on_teleport")
         end
     end)
 end
 
---══════════════ 13. BIND TOMBOL WINDOW ══════════════
+--═══ WINDOW BUTTON HANDLERS ═══
 local minimized = false
 MinBtn.Activated:Connect(function()
     minimized = not minimized
@@ -1883,7 +1864,7 @@ CloseBtn.Activated:Connect(function()
     if type(Spectre.Unload) == "function" then Spectre.Unload() end
 end)
 
---══════════════ 14. AUTO-INSTALL HOOKS ══════════════
+--═══ AUTO-INSTALL HOOKS ═══
 Scheduler.Spawn(function()
     task.wait(0.75)
     if not Spectre.Running then return end
@@ -1896,5 +1877,5 @@ Scheduler.Spawn(function()
     end
 end)
 
-print(string.format("[SPECTRE-SPY] v%s loaded.", Spectre.Version))
+print(string.format("[SPECTRE-SPY] v%s loaded — GUI aktif.", Spectre.Version))
 return Spectre
