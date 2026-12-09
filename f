@@ -1,11 +1,13 @@
 --═══════════════════════════════════════════════════════════════════════════════
---  SPECTRE-SPY v1.3.2 "SAFE DIAGNOSTIC MONOLITH — TASK-FALLBACK"
---  Perbaikan v1.3.2:
---   [A] Task namespace: spawn/defer/delay/wait/cancel dengan fallback
---   [B] LocalPlayer timeout pakai Task.wait
---   [C] GUI parent failure melaporkan detail per-kandidat
---   [Diag] Blok diagnostik persis setelah LP declaration
+--  SPECTRE-SPY v1.3.3 "SAFE DIAGNOSTIC MONOLITH — FINAL"
+--  Perbaikan v1.3.3:
+--   [1] getService: pcall cloneref + validasi return + warn eksplisit
+--   [2] Exec.islclosure: debug.info diakses lewat variabel lokal dengan pcall
+--   [3] BOOT markers di setiap tahap startup
+--   [+] Seluruh perbaikan v1.3.2 dipertahankan
 --═══════════════════════════════════════════════════════════════════════════════
+
+warn("[BOOT] Script started")
 
 local _ENV_ROOT = getgenv and getgenv() or _G
 
@@ -15,7 +17,7 @@ if _ENV_ROOT.__SPECTRE_SPY_INSTANCE and type(_ENV_ROOT.__SPECTRE_SPY_INSTANCE.Un
 end
 
 local Spectre = {
-    Version = "1.3.2-SafeDiagnostic-TaskFallback",
+    Version = "1.3.3-SafeDiagnostic-Final",
     Running = true,
     Modules = {},
     Connections = {},
@@ -43,15 +45,33 @@ local Spectre = {
 }
 _ENV_ROOT.__SPECTRE_SPY_INSTANCE = Spectre
 
---═══ 1. SERVICES (RunService ditambahkan untuk fallback) ═══
+--═══ 1. SERVICE RESOLVER — FIX #1 ═══
 local ServiceCache = {}
 local function getService(name)
-    if ServiceCache[name] then return ServiceCache[name] end
+    if ServiceCache[name] then
+        return ServiceCache[name]
+    end
+
     local ok, srv = pcall(function()
-        return cloneref and cloneref(game:GetService(name)) or game:GetService(name)
+        local service = game:GetService(name)
+
+        if type(cloneref) == "function" then
+            local cloneOk, cloned = pcall(cloneref, service)
+            if cloneOk and cloned then
+                return cloned
+            end
+        end
+
+        return service
     end)
-    if ok and srv then ServiceCache[name] = srv end
-    return srv
+
+    if ok and srv then
+        ServiceCache[name] = srv
+        return srv
+    end
+
+    warn("[SPECTRE] Service gagal:", tostring(name), tostring(srv))
+    return nil
 end
 
 local Players = getService("Players")
@@ -63,11 +83,11 @@ local TextService = getService("TextService")
 local ContentProvider = getService("ContentProvider")
 local CoreGui = getService("CoreGui")
 
+warn("[BOOT] Services initialized")
+
 --═══ 2. DIAGNOSTIC + LP DECLARATION ═══
--- Sesuai permintaan: LP dideklarasikan SEBELUM diagnostik
 local LP = Players and Players.LocalPlayer or nil
 
--- ═══ SPECTRE DIAGNOSTIC ═══
 do
     local taskLib = task
     warn("===== SPECTRE DIAGNOSTIC =====")
@@ -88,15 +108,12 @@ do
     warn("================================")
 end
 
--- LocalPlayer timeout (pakai Task.wait yang akan didefinisikan di bawah — pakai polling sinkron sebagai fallback awal)
 if not LP and Players then
     local t0 = os.clock()
     while not LP and (os.clock() - t0) < 10 do
-        -- Gunakan polling sinkron ringan agar tidak bergantung pada task.wait sebelum Task dideklarasikan
         local ok, p = pcall(function() return Players.LocalPlayer end)
         if ok then LP = p end
         if not LP then
-            -- Beri kesempatan scheduler Roblox berjalan
             if RunService then
                 pcall(function() RunService.Heartbeat:Wait() end)
             else
@@ -110,6 +127,7 @@ if not LP then
     warn("[SPECTRE-SPY] LocalPlayer tidak tersedia dalam 10 detik — script berhenti.")
     return
 end
+warn("[BOOT] LocalPlayer initialized")
 
 --═══ 3. SAFE UTILS ═══
 local function SafePack(...) return { n = select("#", ...), ... } end
@@ -118,7 +136,7 @@ local function SafeUnpack(packed, i, j)
     return table.unpack(packed, i or 1, j or packed.n or #packed)
 end
 
---═══ 4. TASK WRAPPER (FIX A + B) ═══
+--═══ 4. TASK WRAPPER ═══
 local Task = {}
 do
     local realTask = type(task) == "table" and task or {}
@@ -200,6 +218,7 @@ do
     Task.cancel = type(realTask.cancel) == "function" and realTask.cancel or fallbackCancel
 end
 Spectre.Modules.Task = Task
+warn("[BOOT] Task wrapper initialized")
 
 local function trampoline_call(fn, ...)
     if type(fn) ~= "function" then return false, "not a function" end
@@ -254,7 +273,7 @@ local function GetTextBounds(text, fontSize, font, maxWidth)
     return ok2 and v2 or Vector2.new(#tostring(text) * 7, fontSize or 14)
 end
 
---═══ 5. EXECUTOR PROBE ═══
+--═══ 5. EXECUTOR PROBE — FIX #2 (debug.info safety) ═══
 local Exec = {}
 do
     local function probe(names)
@@ -264,6 +283,9 @@ do
         end
         return nil
     end
+
+    local debugInfo = debug and debug.info
+
     Exec.getgenv = probe({"getgenv"}) or function() return _G end
     Exec.getrenv = probe({"getrenv"}) or function() return _G end
     Exec.getmenv = probe({"getmenv"})
@@ -273,9 +295,15 @@ do
     Exec.hookfunction = probe({"hookfunction", "replaceclosure"})
     Exec.hookmetamethod = probe({"hookmetamethod"})
     Exec.newcclosure = probe({"newcclosure"}) or function(f) return f end
+
+    -- [FIX #2] islclosure dengan debug.info yang aman
     Exec.islclosure = probe({"islclosure"}) or function(f)
-        return type(f) == "function" and debug.info(f, "s") ~= "[C]"
+        if type(f) ~= "function" then return false end
+        if type(debugInfo) ~= "function" then return false end
+        local ok, source = pcall(debugInfo, f, "s")
+        return ok and type(source) == "string" and source ~= "[C]"
     end
+
     Exec.isourclosure = probe({"isourclosure", "checkclosure", "isexecutorclosure"})
         or function() return false end
     Exec.getconstants = probe({"getconstants"}) or (debug and debug.getconstants)
@@ -306,7 +334,7 @@ local function safeGetCallingScript()
     return (ok and c) or nil
 end
 
---═══ 6. SCHEDULER (pakai Task namespace) ═══
+--═══ 6. SCHEDULER ═══
 local Scheduler = { Active = true }
 
 local function cleanupThreads()
@@ -371,6 +399,7 @@ function Scheduler.Delay(sec, fn, ...)
     if type(th) == "thread" then table.insert(Spectre.Threads, th) end
     return th
 end
+warn("[BOOT] Scheduler initialized")
 
 --═══ 7. COMMUNICATOR ═══
 local Communicator = {}
@@ -466,10 +495,8 @@ function Storage.LoadSettings()
     if dec.AutoBlockThreshold ~= nil then
         Spectre.State.AutoBlockThreshold = clampNumber(dec.AutoBlockThreshold, Spectre.State.AutoBlockThreshold, 1, 1000)
     end
-    local cb = sanitizeStringMap(dec.BlockList)
-    if cb then Spectre.State.BlockList = cb end
-    local ci = sanitizeStringMap(dec.IgnoreList)
-    if ci then Spectre.State.IgnoreList = ci end
+    local cb = sanitizeStringMap(dec.BlockList); if cb then Spectre.State.BlockList = cb end
+    local ci = sanitizeStringMap(dec.IgnoreList); if ci then Spectre.State.IgnoreList = ci end
     return true
 end
 
@@ -484,21 +511,18 @@ Scheduler.Spawn(function()
     local sessionFile = Storage.LogFolder .. "/session_" .. os.date("%Y%m%d_%H%M%S") .. ".log"
     while Spectre.Running and Scheduler.Active do
         Task.wait(2.5)
-
         for i = #Spectre.Threads, 1, -1 do
             local t = Spectre.Threads[i]
             if type(t) ~= "thread" or coroutine.status(t) == "dead" then
                 table.remove(Spectre.Threads, i)
             end
         end
-
         local nowClock = os.clock()
         for k, rc in pairs(Spectre.State.RateCounters) do
             if type(rc) == "table" and (nowClock - (rc.windowStart or 0)) > 10 then
                 Spectre.State.RateCounters[k] = nil
             end
         end
-
         if #Storage.Buffer > 0 and Exec.writefile and ensureFolders() then
             local chunk = table.concat(Storage.Buffer, "\n") .. "\n"
             local wrote = false
@@ -524,8 +548,9 @@ end)
 --═══ 9. DATA-TO-CODE ═══
 local DataToCode = {}
 do
-    local function getNilCode(name, cn) return string.format("getNil(%q, %q)", tostring(name), tostring(cn)) end
-
+    local function getNilCode(name, cn)
+        return string.format("getNil(%q, %q)", tostring(name), tostring(cn))
+    end
     local function getInstancePath(inst, mode)
         if typeof(inst) ~= "Instance" then return "nil" end
         if inst == game then return "game" end
@@ -598,13 +623,14 @@ do
             local lim = math.min(len, 64)
             local bytes = {}
             for i = 0, lim - 1 do table.insert(bytes, tostring(buffer.readu8(buf, i))) end
-            return string.format("(function() local b=buffer.create(%d); local d={%s}; for i,v in ipairs(d) do buffer.writeu8(b,i-1,v) end; return b end)()",
+            return string.format(
+                "(function() local b=buffer.create(%d); local d={%s}; for i,v in ipairs(d) do buffer.writeu8(b,i-1,v) end; return b end)()",
                 lim, table.concat(bytes, ","))
         end,
         ["thread"] = function(v) return string.format("nil --[[ %s ]]", tostring(v)) end,
         ["userdata"] = function(v) return string.format("newproxy(true) --[[ %s ]]", tostring(v)) end,
         ["function"] = function(v)
-            local n = debug.info and debug.info(v, "n") or ""
+            local n = (debug and debug.info and debug.info(v, "n")) or ""
             return string.format("function() end --[[ %s ]]", n ~= "" and n or "anon")
         end,
         ["BrickColor"] = function(v) return string.format("BrickColor.new(%q)", v.Name) end,
@@ -1104,10 +1130,10 @@ function Spectre.Unload()
     if _ENV_ROOT.__SPECTRE_SPY_INSTANCE == Spectre then
         _ENV_ROOT.__SPECTRE_SPY_INSTANCE = nil
     end
-    print("[SPECTRE-SPY] Unloaded bersih.")
+    warn("[SPECTRE-SPY] Unloaded bersih.")
 end
 
---═══ 15. GUI PARENT (FIX C — diagnostik per-kandidat) ═══
+--═══ 15. GUI PARENT ═══
 local function getGuiCandidates()
     local list, seen = {}, {}
     local function add(inst)
@@ -1140,6 +1166,7 @@ local function getGuiCandidates()
 end
 
 local candidates = getGuiCandidates()
+warn("[BOOT] GUI candidates checked: " .. tostring(#candidates))
 if #candidates == 0 then
     warn("[SPECTRE-SPY] Tidak ada GUI parent yang tersedia. Unload.")
     Spectre.Unload()
@@ -1164,7 +1191,7 @@ for _, parent in ipairs(candidates) do
     local ok, err = pcall(function() gui.Parent = parent end)
     if ok and gui.Parent == parent then
         ScreenGui = gui
-        print("[SPECTRE-SPY] GUI dipasang di: " .. label)
+        warn("[SPECTRE-SPY] GUI dipasang di: " .. label)
         break
     else
         local reason = (ok and "silent-fail (Parent ~= target)") or tostring(err)
@@ -1183,6 +1210,7 @@ if not ScreenGui then
     Spectre.Unload()
     return Spectre
 end
+warn("[BOOT] ScreenGui created")
 
 --═══ 16. UI BUILD ═══
 local ToastHolder = Instance.new("Frame")
@@ -1415,7 +1443,6 @@ ActionGrid.BackgroundTransparency = 1; ActionGrid.ZIndex = 13; ActionGrid.Parent
 local AGL = Instance.new("UIGridLayout", ActionGrid)
 AGL.CellSize = UDim2.new(0.24, 0, 0, 21); AGL.CellPadding = UDim2.new(0.013, 0, 0, 4)
 
--- Forward declare RemoteButtons SEBELUM callback
 local RemoteButtons = {}
 
 local function addActionBtn(label, cb)
@@ -1711,7 +1738,7 @@ do
     local bV = makeSub("Vulns", "1. Pola Mencurigakan (0)")
     local bA = makeSub("Affected", "2. Bagian Terdampak (0)")
 
-    local function refreshAudit()
+    RB.Activated:Connect(function()
         local rep = SecurityAudit.RunFullScan()
         PctBadge.Text = string.format("Terekspos: %d%%", rep.ExposurePercent or 0)
         PT.Text = string.format("Permukaan Remote Terekspos: %d%% (%d/%d) — BUKAN ukuran keamanan",
@@ -1727,11 +1754,7 @@ do
         bV.Text = string.format("1. Pola Mencurigakan (%d)", #(rep.Vulnerabilities or {}))
         bA.Text = string.format("2. Bagian Terdampak (%d)", #(rep.AffectedPaths or {}))
         renderItems()
-    end
-
-    RB.Activated:Connect(function()
-        refreshAudit()
-        SonnerNotify("Audit", "Scan selesai: " .. (SecurityAudit.Report.ExposurePercent or 0) .. "% terekspos")
+        SonnerNotify("Audit", "Scan selesai: " .. pct .. "% terekspos")
     end)
     CB.Activated:Connect(function()
         local rep = SecurityAudit.Report
@@ -1857,8 +1880,7 @@ do
     for k, ok in pairs(Exec.Capabilities) do
         table.insert(lines, string.format("%-24s : %s", k, ok and "SUPPORTED" or "MISSING"))
     end
-    table.insert(lines, "")
-    table.insert(lines, "=== TASK FALLBACK STATUS ===")
+    table.insert(lines, ""); table.insert(lines, "=== TASK FALLBACK ===")
     table.insert(lines, "spawn : " .. (type(task) == "table" and type(task.spawn) == "function" and "native" or "fallback"))
     table.insert(lines, "defer : " .. (type(task) == "table" and type(task.defer) == "function" and "native" or "fallback"))
     table.insert(lines, "delay : " .. (type(task) == "table" and type(task.delay) == "function" and "native" or "fallback"))
@@ -1936,6 +1958,8 @@ do
     end)
 end
 
+warn("[BOOT] UI construction completed")
+
 --═══ WINDOW BUTTON HANDLERS ═══
 local minimized = false
 MinBtn.Activated:Connect(function()
@@ -1966,5 +1990,5 @@ Scheduler.Spawn(function()
     end
 end)
 
-print(string.format("[SPECTRE-SPY] v%s loaded — GUI aktif.", Spectre.Version))
+warn(string.format("[SPECTRE-SPY] v%s loaded — GUI aktif.", Spectre.Version))
 return Spectre
