@@ -1,434 +1,568 @@
---!strict
--- RemoteSpy Core (Lapisan 1 - 3) untuk Delta Executor
--- Mengikuti urutan: Cek API -> Tabel getgenv() -> 1 Hook __namecall -> Serializer & Riwayat -> Kontrol
+--!nocheck
+-- =====================================================================
+-- RemoteSpy Delta — Arsitektur getconnections + per-instance hook
+-- Mode: single-user / diagnostik pribadi
+-- Tidak ada __namecall global yang dipasang otomatis.
+-- =====================================================================
 
-local Players = game:GetService("Players")
+-- =====================================================================
+-- GUARD API
+-- =====================================================================
+if typeof(getgenv) ~= "function" then warn("[RS] no getgenv"); return end
+if typeof(getrawmetatable) ~= "function" then warn("[RS] no getrawmetatable"); return end
+if typeof(setreadonly) ~= "function" then warn("[RS] no setreadonly"); return end
+if typeof(newcclosure) ~= "function" then warn("[RS] no newcclosure"); return end
+if typeof(checkcaller) ~= "function" then warn("[RS] no checkcaller"); return end
+if typeof(getconnections) ~= "function" then warn("[RS] no getconnections"); return end
+if typeof(hookfunction) ~= "function" then warn("[RS] no hookfunction"); return end
 
-local GEnv: {[string]: any} = (typeof(getgenv) == "function" and getgenv()) or _G
+local HAS_HOOKMETAMETHOD = (typeof(hookmetamethod) == "function")
+local HAS_LOADSTRING = (typeof(loadstring) == "function")
 
--- Hentikan duplikasi jika script dijalankan ulang
-if typeof(GEnv.__RemoteSpyUnload) == "function" then
-	pcall(GEnv.__RemoteSpyUnload)
+print("[RS] Guard OK | hookmetamethod:", HAS_HOOKMETAMETHOD,
+      "| loadstring:", HAS_LOADSTRING)
+print("[RS] Single-user. Jangan dibagikan tanpa review.")
+
+-- =====================================================================
+-- STATE
+-- =====================================================================
+local GEnv = getgenv()
+
+if typeof(GEnv.__RS_Unload) == "function" then
+    pcall(GEnv.__RS_Unload)
 end
 
--- =====================================================================
--- TAHAP 1: CEK API (173-178 & fallback)
--- =====================================================================
-local getrawmetatable_fn = (typeof(getrawmetatable) == "function") and getrawmetatable or nil
-local setreadonly_fn = (typeof(setreadonly) == "function") and setreadonly or nil
-local getnamecallmethod_fn = (typeof(getnamecallmethod) == "function") and getnamecallmethod or nil
-local checkcaller_fn = (typeof(checkcaller) == "function") and checkcaller or function() return false end
-local newcclosure_fn = (typeof(newcclosure) == "function") and newcclosure or function(f) return f end
-local hookmetamethod_fn = (typeof(hookmetamethod) == "function") and hookmetamethod or nil
-
-if not (getrawmetatable_fn and getnamecallmethod_fn) then
-	warn("[RemoteSpy] API metatable dasar tidak tersedia di executor ini.")
-	return
-end
-
--- =====================================================================
--- TAHAP 2: INISIALISASI TABEL KONTROL & RIWAYAT DI getgenv()
--- =====================================================================
 local MAX_HISTORY = 300
+local MAX_PER_REMOTE = 100
+local MAX_REMOTE_KEYS = 200
 local MAX_TABLE_DEPTH = 4
+local MAX_TABLE_KEYS = 40
 
-GEnv.__blocklist = GEnv.__blocklist or {}          -- [remoteName atau fullName] = true
-GEnv.__ignorelist = GEnv.__ignorelist or {}        -- [remoteName atau fullName] = true
-GEnv.__filters = GEnv.__filters or {}              -- array of { remote: string?, argIndex: number?, expected: any, op: "=="|"~=", action: "block"|"ignore" }
-GEnv.__remoteHistory = GEnv.__remoteHistory or {}    -- array of log entries
-GEnv.__remoteByName = GEnv.__remoteByName or {}      -- [key] = array of log entries
-GEnv.__spyEnabled = (GEnv.__spyEnabled == nil) and true or GEnv.__spyEnabled
-GEnv.__logClientEvents = (GEnv.__logClientEvents == nil) and true or GEnv.__logClientEvents
-GEnv.__replaying = false
+GEnv.__rs_history = GEnv.__rs_history or {}
+GEnv.__rs_by_name = GEnv.__rs_by_name or {}
+GEnv.__rs_blocklist = GEnv.__rs_blocklist or {}
+GEnv.__rs_ignorelist = GEnv.__rs_ignorelist or {}
+GEnv.__rs_incoming_hooked = GEnv.__rs_incoming_hooked or {}
+GEnv.__rs_outgoing_hooked = GEnv.__rs_outgoing_hooked or {}
+GEnv.__rs_unhookers = GEnv.__rs_unhookers or {}
+GEnv.__rs_shared_mt_detected = false
+GEnv.__rs_global_outgoing_installed = false
+GEnv.__rs_replaying = false
+GEnv.__rs_running = true
+GEnv.__rs_stats = { scanned = 0, incoming = 0, outgoing = 0, logged = 0 }
 
-local RateBuckets: {[string]: {count: number, resetAt: number}} = {}
-
-local function allowRate(key: string, maxPerSec: number): boolean
-	local now = os.clock()
-	local bucket = RateBuckets[key]
-	if not bucket or now >= bucket.resetAt then
-		RateBuckets[key] = { count = 1, resetAt = now + 1 }
-		return true
-	end
-	if bucket.count < maxPerSec then
-		bucket.count += 1
-		return true
-	end
-	return false
+local RateBuckets = {}
+local function allowRate(key, maxPerSec)
+    local now = os.clock()
+    local b = RateBuckets[key]
+    if not b or now >= b.resetAt then
+        RateBuckets[key] = { count = 1, resetAt = now + 1 }
+        return true
+    end
+    if b.count < maxPerSec then
+        b.count = b.count + 1
+        return true
+    end
+    return false
 end
 
 -- =====================================================================
--- LAPISAN 2: SERIALIZER & RIWAYAT (ITEM 41-48, 66-121)
+-- SERIALIZER
 -- =====================================================================
-local function escapeLuaString(s: string): string
-	local ok, encoded = pcall(function()
-		return string.format("%q", s)
-	end)
-	if ok and typeof(encoded) == "string" then
-		return encoded
-	end
-	return '"' .. tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n") .. '"'
+local function escapeLuaString(s)
+    local ok, enc = pcall(string.format, "%q", s)
+    if ok and typeof(enc) == "string" then return enc end
+    return '"' .. tostring(s):gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\n", "\\n") .. '"'
 end
 
-local function getInstancePath(inst: Instance): string
-	local ok, result = pcall(function()
-		local parts: {string} = {}
-		local curr: Instance? = inst
-		local guard = 0
-		while curr and curr ~= game and guard < 64 do
-			guard += 1
-			local name = curr.Name
-			if name:match("^[%a_][%w_]*$") then
-				table.insert(parts, 1, "." .. name)
-			else
-				table.insert(parts, 1, "[" .. escapeLuaString(name) .. "]")
-			end
-			curr = curr.Parent
-		end
-		if #parts == 0 then
-			return "game"
-		end
-		local joined = table.concat(parts)
-		if joined:sub(1, 1) == "." then
-			joined = joined:sub(2)
-		end
-		return "game." .. joined
-	end)
-	return (ok and typeof(result) == "string") and result or ("game --[[" .. tostring(inst) .. "]]")
+local function getInstancePath(inst)
+    local ok, res = pcall(function()
+        local parts = {}
+        local curr = inst
+        local guard = 0
+        while curr and curr ~= game and guard < 64 do
+            guard = guard + 1
+            local name = curr.Name
+            if name:match("^[%a_][%w_]*$") then
+                table.insert(parts, 1, "." .. name)
+            else
+                table.insert(parts, 1, "[" .. escapeLuaString(name) .. "]")
+            end
+            curr = curr.Parent
+        end
+        if #parts == 0 then return "game" end
+        local joined = table.concat(parts)
+        if joined:sub(1, 1) == "." then joined = joined:sub(2) end
+        return "game." .. joined
+    end)
+    if ok and typeof(res) == "string" then return res end
+    return "--[[Instance path gagal]]"
 end
 
-local function serializeValue(val: any, depth: number?, visited: {[table]: boolean}?): string
-	local d = depth or 0
-	local seen = visited or {}
-	local t = typeof(val)
-
-	if t == "nil" then
-		return "nil"
-	elseif t == "boolean" or t == "number" then
-		return tostring(val)
-	elseif t == "string" then
-		return escapeLuaString(val)
-	elseif t == "Instance" then
-		return getInstancePath(val :: Instance)
-	elseif t == "Vector3" then
-		local v = val :: Vector3
-		return string.format("Vector3.new(%s, %s, %s)", tostring(v.X), tostring(v.Y), tostring(v.Z))
-	elseif t == "Vector2" then
-		local v = val :: Vector2
-		return string.format("Vector2.new(%s, %s)", tostring(v.X), tostring(v.Y))
-	elseif t == "CFrame" then
-		local ok, comps = pcall(function()
-			return { (val :: CFrame):GetComponents() }
-		end)
-		if ok and #comps >= 12 then
-			local strComps = {}
-			for i = 1, 12 do
-				strComps[i] = tostring(comps[i])
-			end
-			return "CFrame.new(" .. table.concat(strComps, ", ") .. ")"
-		end
-		return "CFrame.new()"
-	elseif t == "Color3" then
-		local c = val :: Color3
-		return string.format("Color3.new(%s, %s, %s)", tostring(c.R), tostring(c.G), tostring(c.B))
-	elseif t == "UDim" then
-		local u = val :: UDim
-		return string.format("UDim.new(%s, %s)", tostring(u.Scale), tostring(u.Offset))
-	elseif t == "UDim2" then
-		local u = val :: UDim2
-		return string.format("UDim2.new(%s, %s, %s, %s)", tostring(u.X.Scale), tostring(u.X.Offset), tostring(u.Y.Scale), tostring(u.Y.Offset))
-	elseif t == "EnumItem" then
-		return tostring(val)
-	elseif t == "buffer" then
-		local okLen, len = pcall(buffer.len, val)
-		return okLen and string.format("--[[buffer len=%d]]", len) or "--[[buffer]]"
-	elseif t == "function" then
-		local okInfo, info = pcall(debug.info, val, "n")
-		local fnName = (okInfo and typeof(info) == "string" and info ~= "") and info or "anonymous"
-		return string.format("--[[function: %s]]", fnName)
-	elseif t == "table" then
-		if d >= MAX_TABLE_DEPTH then
-			return "{--[[max_depth]]}"
-		end
-		if seen[val] then
-			return "{--[[cycle]]}"
-		end
-		seen[val] = true
-
-		local parts: {string} = {}
-		local count = 0
-		for k, v in pairs(val) do
-			count += 1
-			if count > 40 then
-				table.insert(parts, "--[[truncated]]")
-				break
-			end
-			local kStr = (typeof(k) == "string" and k:match("^[%a_][%w_]*$"))
-				and (k .. " = ")
-				or ("[" .. serializeValue(k, d + 1, seen) .. "] = ")
-			table.insert(parts, kStr .. serializeValue(v, d + 1, seen))
-		end
-
-		seen[val] = nil
-		return "{ " .. table.concat(parts, ", ") .. " }"
-	else
-		return string.format("--[[%s: %s]]", t, tostring(val))
-	end
+local function serializeValue(val, depth, visited)
+    local d = depth or 0
+    local seen = visited or {}
+    local t = typeof(val)
+    if t == "nil" then return "nil" end
+    if t == "boolean" or t == "number" then return tostring(val) end
+    if t == "string" then return escapeLuaString(val) end
+    if t == "Instance" then return getInstancePath(val) end
+    if t == "Vector3" then
+        return string.format("Vector3.new(%s,%s,%s)", tostring(val.X), tostring(val.Y), tostring(val.Z))
+    end
+    if t == "Vector2" then
+        return string.format("Vector2.new(%s,%s)", tostring(val.X), tostring(val.Y))
+    end
+    if t == "CFrame" then
+        local ok, comps = pcall(function() return { val:GetComponents() } end)
+        if ok and #comps >= 12 then
+            local sc = {}
+            for i = 1, 12 do sc[i] = tostring(comps[i]) end
+            return "CFrame.new(" .. table.concat(sc, ",") .. ")"
+        end
+        return "CFrame.new()"
+    end
+    if t == "Color3" then
+        return string.format("Color3.new(%s,%s,%s)", tostring(val.R), tostring(val.G), tostring(val.B))
+    end
+    if t == "UDim" then
+        return string.format("UDim.new(%s,%s)", tostring(val.Scale), tostring(val.Offset))
+    end
+    if t == "UDim2" then
+        return string.format("UDim2.new(%s,%s,%s,%s)",
+            tostring(val.X.Scale), tostring(val.X.Offset),
+            tostring(val.Y.Scale), tostring(val.Y.Offset))
+    end
+    if t == "EnumItem" then return tostring(val) end
+    if t == "buffer" then
+        local okLen, len = pcall(buffer.len, val)
+        return okLen and string.format("--[[buffer len=%d]]", len) or "--[[buffer]]"
+    end
+    if t == "function" then
+        local okI, info = pcall(debug.info, val, "n")
+        local nm = (okI and typeof(info) == "string" and info ~= "") and info or "anonymous"
+        return "--[[function: " .. nm .. "]]"
+    end
+    if t == "table" then
+        if d >= MAX_TABLE_DEPTH then return "{--[[max_depth]]}" end
+        if seen[val] then return "{--[[cycle]]}" end
+        seen[val] = true
+        local parts = {}
+        local count = 0
+        for k, v in pairs(val) do
+            count = count + 1
+            if count > MAX_TABLE_KEYS then
+                table.insert(parts, "--[[truncated]]")
+                break
+            end
+            local kStr
+            if typeof(k) == "string" and k:match("^[%a_][%w_]*$") then
+                kStr = k .. " = "
+            else
+                kStr = "[" .. serializeValue(k, d + 1, seen) .. "] = "
+            end
+            table.insert(parts, kStr .. serializeValue(v, d + 1, seen))
+        end
+        seen[val] = nil
+        return "{ " .. table.concat(parts, ", ") .. " }"
+    end
+    return "--[[" .. t .. ": " .. tostring(val) .. "]]"
 end
 
-local function serializeArgs(args: {any}): string
-	if #args == 0 then
-		return ""
-	end
-	local out: {string} = {}
-	for i = 1, #args do
-		local ok, res = pcall(serializeValue, args[i], 0, {})
-		out[i] = ok and res or "<?>"
-	end
-	return table.concat(out, ", ")
+local function serializeArgs(args)
+    local n = args.n or #args
+    if n == 0 then return "" end
+    local out = {}
+    for i = 1, n do
+        local ok, res = pcall(serializeValue, args[i], 0, {})
+        out[i] = ok and res or "<?>"
+    end
+    return table.concat(out, ", ")
 end
 
-local function buildCallCode(entry: {[string]: any}): string
-	local path = entry.path or "game.ReplicatedStorage.Remote"
-	local method = entry.method or "FireServer"
-	local argsCode = entry.argsSerialized or ""
-	return string.format("%s:%s(%s)", path, method, argsCode)
-end
-
-local function pushHistory(entry: {[string]: any})
-	local history = GEnv.__remoteHistory
-	table.insert(history, entry)
-	if #history > MAX_HISTORY then
-		table.remove(history, 1)
-	end
-
-	local key = entry.fullName or entry.name or "Unknown"
-	GEnv.__remoteByName[key] = GEnv.__remoteByName[key] or {}
-	table.insert(GEnv.__remoteByName[key], entry)
-	if #GEnv.__remoteByName[key] > 100 then
-		table.remove(GEnv.__remoteByName[key], 1)
-	end
+local function buildCallCode(entry)
+    local path = entry.path or "game.ReplicatedStorage.Remote"
+    local method = entry.method or "FireServer"
+    return string.format("%s:%s(%s)", path, method, entry.argsSerialized or "")
 end
 
 -- =====================================================================
--- LAPISAN 3: KONTROL (BLOCKLIST, IGNORELIST, FILTER, REPLAY)
+-- HISTORY
 -- =====================================================================
-local function isListed(tbl: {[string]: boolean}, name: string, fullName: string): boolean
-	return tbl[name] == true or tbl[fullName] == true
-end
+local function pushHistory(entry)
+    local h = GEnv.__rs_history
+    table.insert(h, entry)
+    if #h > MAX_HISTORY then table.remove(h, 1) end
 
-local function evaluateFilters(remoteName: string, fullName: string, args: {any}): string?
-	local filters = GEnv.__filters
-	if typeof(filters) ~= "table" then
-		return nil
-	end
-	for _, flt in ipairs(filters) do
-		if typeof(flt) == "table" then
-			local targetMatch = (flt.remote == nil) or (flt.remote == remoteName) or (flt.remote == fullName)
-			if targetMatch then
-				local idx = flt.argIndex or 1
-				local actual = args[idx]
-				local expected = flt.expected
-				local op = flt.op or "=="
-				local matched = (op == "==") and (actual == expected)
-					or (op == "~=") and (actual ~= expected)
-					or false
-				if matched and (flt.action == "block" or flt.action == "ignore") then
-					return flt.action
-				end
-			end
-		end
-	end
-	return nil
-end
-
-local function recordCall(remote: Instance, method: string, rawArgs: {any})
-	if not GEnv.__spyEnabled then
-		return
-	end
-	if method == "OnClientEvent" and not GEnv.__logClientEvents then
-		return
-	end
-
-	local okMeta, name, fullName, path = pcall(function()
-		return remote.Name, remote:GetFullName(), getInstancePath(remote)
-	end)
-	if not okMeta then
-		return
-	end
-
-	local rateKey = fullName .. ":" .. method
-	if not allowRate(rateKey, 60) then
-		return
-	end
-
-	local okSer, serialized = pcall(serializeArgs, rawArgs)
-	local entry = {
-		name = name,
-		fullName = fullName,
-		path = path,
-		className = remote.ClassName,
-		method = method,
-		time = os.clock(),
-		argsSerialized = okSer and serialized or "<?>",
-		argCount = #rawArgs,
-		isReplay = GEnv.__replaying == true,
-	}
-	entry.code = buildCallCode(entry)
-
-	pushHistory(entry)
-end
-
--- Helper replay aman (menghindari loop via flag __replaying)
-GEnv.ReplayEntry = function(entry: {[string]: any}, times: number?, delaySec: number?): boolean
-	if typeof(entry) ~= "table" or typeof(entry.path) ~= "string" then
-		return false
-	end
-	local count = math.clamp(tonumber(times) or 1, 1, 25)
-	local waitTime = math.max(tonumber(delaySec) or 0.05, 0.01)
-
-	task.spawn(function()
-		for _ = 1, count do
-			if not allowRate("replay:" .. entry.path, 20) then
-				break
-			end
-			GEnv.__replaying = true
-			pcall(function()
-				local fn = loadstring(entry.code)
-				if typeof(fn) == "function" then
-					fn()
-				end
-			end)
-			GEnv.__replaying = false
-			if count > 1 then
-				task.wait(waitTime)
-			end
-		end
-	end)
-	return true
+    local key = entry.fullName or entry.name or "Unknown"
+    local bucket = GEnv.__rs_by_name[key]
+    if not bucket then
+        local cnt = 0
+        for _ in pairs(GEnv.__rs_by_name) do cnt = cnt + 1 end
+        if cnt >= MAX_REMOTE_KEYS then return end
+        bucket = {}
+        GEnv.__rs_by_name[key] = bucket
+    end
+    table.insert(bucket, entry)
+    if #bucket > MAX_PER_REMOTE then table.remove(bucket, 1) end
 end
 
 -- =====================================================================
--- TAHAP 3: SATU HOOK __namecall GLOBAL (LAPISAN 1)
+-- KONTROL
 -- =====================================================================
-local WATCHED_METHODS: {[string]: boolean} = {
-	FireServer = true,
-	InvokeServer = true,
-	fireServer = true,
-	invokeServer = true,
-}
-
-local WATCHED_CLASSES: {[string]: boolean} = {
-	RemoteEvent = true,
-	RemoteFunction = true,
-	UnreliableRemoteEvent = true,
-}
-
-local mt = getrawmetatable_fn(game)
-local oldNameCall = mt.__namecall
-local hookInstalled = false
-
-local function namecallHandler(self: any, ...: any): any
-	-- LANGKAH 1: lewati panggilan dari skrip sendiri agar tidak loop
-	if checkcaller_fn() then
-		return oldNameCall(self, ...)
-	end
-
-	-- LANGKAH 2: cek nama method
-	local method = getnamecallmethod_fn()
-	if typeof(method) ~= "string" or not WATCHED_METHODS[method] then
-		return oldNameCall(self, ...)
-	end
-
-	-- LANGKAH 3: verifikasi Instance & ClassName secara aman
-	if typeof(self) ~= "Instance" then
-		return oldNameCall(self, ...)
-	end
-	local okClass, className = pcall(function()
-		return self.ClassName
-	end)
-	if not okClass or not WATCHED_CLASSES[className] then
-		return oldNameCall(self, ...)
-	end
-
-	local okNames, remoteName, fullName = pcall(function()
-		return self.Name, self:GetFullName()
-	end)
-	remoteName = okNames and remoteName or ""
-	fullName = okNames and fullName or ""
-
-	-- LANGKAH 4: cek blocklist & ignorelist
-	if isListed(GEnv.__blocklist, remoteName, fullName) then
-		return nil
-	end
-	if isListed(GEnv.__ignorelist, remoteName, fullName) then
-		return oldNameCall(self, ...)
-	end
-
-	local varargs = table.pack(...)
-	local filterAction = evaluateFilters(remoteName, fullName, varargs)
-	if filterAction == "block" then
-		return nil
-	elseif filterAction == "ignore" then
-		return oldNameCall(self, ...)
-	end
-
-	-- LANGKAH 5: catat ke Lapisan 2 dalam pcall
-	pcall(recordCall, self, method, varargs)
-
-	-- LANGKAH 6: selalu kembalikan panggilan asli di akhir
-	return oldNameCall(self, ...)
+local function isListed(tbl, name, fullName)
+    return tbl[name] == true or tbl[fullName] == true
 end
 
-local wrappedHook = newcclosure_fn(namecallHandler)
+local function recordCall(remote, kind, rawArgs, returnValue)
+    if not GEnv.__rs_running then return end
+    if GEnv.__rs_replaying then return end
 
-if hookmetamethod_fn then
-	local okHook = pcall(function()
-		hookmetamethod_fn(game, "__namecall", wrappedHook)
-		hookInstalled = true
-	end)
+    local okMeta, name, fullName, path = pcall(function()
+        return remote.Name, remote:GetFullName(), getInstancePath(remote)
+    end)
+    if not okMeta then return end
+
+    local rateKey = tostring(fullName) .. ":" .. kind
+    if not allowRate(rateKey, 60) then return end
+
+    local okSer, ser = pcall(serializeArgs, rawArgs)
+    local entry = {
+        name = name,
+        fullName = fullName,
+        path = path,
+        className = (function()
+            local ok, c = pcall(function() return remote.ClassName end)
+            return ok and c or "Unknown"
+        end)(),
+        method = kind,
+        time = os.clock(),
+        argsSerialized = okSer and ser or "<?>",
+        argCount = rawArgs.n or #rawArgs,
+        returnSerialized = returnValue ~= nil and (function()
+            local ok, r = pcall(serializeValue, returnValue, 0, {})
+            return ok and r or "<?>"
+        end)() or nil,
+        isReplay = false,
+    }
+    entry.code = buildCallCode(entry)
+    pushHistory(entry)
+    GEnv.__rs_stats.logged = GEnv.__rs_stats.logged + 1
 end
 
-if not hookInstalled then
-	if setreadonly_fn then
-		pcall(setreadonly_fn, mt, false)
-	end
-	local okRaw = pcall(function()
-		rawset(mt, "__namecall", wrappedHook)
-		hookInstalled = true
-	end)
-	if setreadonly_fn then
-		pcall(setreadonly_fn, mt, true)
-	end
-	if not okRaw then
-		warn("[RemoteSpy] Gagal memasang hook __namecall.")
-		return
-	end
+-- =====================================================================
+-- INCOMING via getconnections (AMAN, TERBUKTI)
+-- =====================================================================
+local function wrapIncomingCallback(remote, kind, callback)
+    if typeof(callback) ~= "function" then return false end
+    if GEnv.__rs_incoming_hooked[callback] then return false end
+    GEnv.__rs_incoming_hooked[callback] = true
+
+    local oldFn = callback
+    local newFn
+    local okHook, err = pcall(function()
+        newFn = hookfunction(oldFn, function(...)
+            local okCaller, caller = pcall(checkcaller)
+            if okCaller and caller then
+                return oldFn(...)
+            end
+
+            -- block incoming: jangan panggil callback asli
+            if isListed(GEnv.__rs_blocklist, remote.Name, remote:GetFullName()) then
+                return nil
+            end
+            if isListed(GEnv.__rs_ignorelist, remote.Name, remote:GetFullName()) then
+                return oldFn(...)
+            end
+
+            local args = table.pack(...)
+            local okRet, ret = pcall(oldFn, ...)
+            pcall(recordCall, remote, kind, args, okRet and ret or nil)
+            if not okRet then
+                return nil
+            end
+            return ret
+        end)
+    end)
+    if not okHook or typeof(newFn) ~= "function" then
+        warn("[RS] hookfunction gagal (" .. remote.Name .. "): " .. tostring(err))
+        GEnv.__rs_incoming_hooked[callback] = nil
+        return false
+    end
+
+    table.insert(GEnv.__rs_unhookers, function()
+        pcall(hookfunction, oldFn, newFn)
+    end)
+    GEnv.__rs_stats.incoming = GEnv.__rs_stats.incoming + 1
+    return true
 end
 
-GEnv.__RemoteSpyUnload = function()
-	GEnv.__spyEnabled = false
-	if setreadonly_fn then
-		pcall(setreadonly_fn, mt, false)
-	end
-	pcall(function()
-		rawset(mt, "__namecall", oldNameCall)
-	end)
-	if setreadonly_fn then
-		pcall(setreadonly_fn, mt, true)
-	end
+local function scanIncoming()
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("RemoteEvent") then
+            local ok, conns = pcall(getconnections, obj.OnClientEvent)
+            if ok and typeof(conns) == "table" then
+                for _, conn in ipairs(conns) do
+                    if conn.Function then
+                        pcall(wrapIncomingCallback, obj, "OnClientEvent", conn.Function)
+                    end
+                end
+            end
+        elseif obj:IsA("RemoteFunction") then
+            local ok, conns = pcall(getconnections, obj.OnClientInvoke)
+            if ok and typeof(conns) == "table" then
+                for _, conn in ipairs(conns) do
+                    if conn.Function then
+                        pcall(wrapIncomingCallback, obj, "OnClientInvoke", conn.Function)
+                    end
+                end
+            end
+        end
+    end
 end
 
-print("[RemoteSpy] Aktif. Log tersimpan di getgenv().__remoteHistory")
-```[cite: 1, 2]
+-- =====================================================================
+-- OUTGOING — deteksi metatable dulu
+-- =====================================================================
+local gameMt = getrawmetatable(game)
+if typeof(gameMt) ~= "table" then
+    warn("[RS] getrawmetatable(game) nil. Outgoing hook tidak bisa dianalisis.")
+end
 
----
+local function tryHookOutgoingPerInstance(remote)
+    if GEnv.__rs_outgoing_hooked[remote] then return false end
+    local ok, mtObj = pcall(getrawmetatable, remote)
+    if not ok or typeof(mtObj) ~= "table" then return false end
 
-### Cara Memakai & Langkah Berikutnya
-* **Melihat hasil tangkapan sebelum GUI dibuat:** Setelah script jalan dan remote di game terpicu, log masuk ke `getgenv().__remoteHistory` (tiap entri punya `name`, `fullName`, `path`, `method`, `argsSerialized`, dan `code` siap replay)[cite: 1, 2].
-* **Memblokir / mengabaikan remote:** Tambahkan nama atau path remote ke `getgenv().__blocklist["NamaRemote"] = true` atau `getgenv().__ignorelist["NamaRemote"] = true`[cite: 1, 2].
-* **Melepas hook:** Panggil `getgenv().__RemoteSpyUnload()` untuk mengembalikan `__namecall` ke fungsi aslinya[cite: 1].
+    if mtObj == gameMt then
+        GEnv.__rs_shared_mt_detected = true
+        return false  -- shared metatable, per-instance tidak mungkin
+    end
 
-Kalau kamu ingin lanjutkan ke **TAHAP 7–8** pada panduan (misalnya menambahkan **GUI ringan** pembaca `__remoteHistory`, fitur **copy clipboard**, atau **hook tambahan tertentu** dari daftar), beri tahu saja bagian mana yang mau ditambahkan berikutnya[cite: 1, 2].
+    local okOld, oldNC = pcall(function() return mtObj.__namecall end)
+    if not okOld or typeof(oldNC) ~= "function" then return false end
 
-<FollowUp label="Lanjut tambah GUI ringan atau fitur tertentu dari daftar?" query="Tambahkan GUI ringan yang membaca getgenv().__remoteHistory serta tombol block, ignore, dan replay."/>
+    pcall(setreadonly, mtObj, false)
+    local okSet = pcall(function()
+        rawset(mtObj, "__namecall", newcclosure(function(self, ...)
+            local okCaller, caller = pcall(checkcaller)
+            if okCaller and caller then return oldNC(self, ...) end
+            if GEnv.__rs_replaying then return oldNC(self, ...) end
+
+            pcall(function()
+                local method = getnamecallmethod()
+                if method ~= "FireServer" and method ~= "InvokeServer" then return end
+                if isListed(GEnv.__rs_blocklist, self.Name, self:GetFullName()) then
+                    GEnv.__rs_lastBlocked = true
+                    return
+                end
+                if isListed(GEnv.__rs_ignorelist, self.Name, self:GetFullName()) then return end
+                local args = table.pack(...)
+                recordCall(self, method, args, nil)
+            end)
+
+            if GEnv.__rs_lastBlocked then
+                GEnv.__rs_lastBlocked = nil
+                return nil
+            end
+            return oldNC(self, ...)
+        end))
+    end)
+    pcall(setreadonly, mtObj, true)
+
+    if okSet then
+        GEnv.__rs_outgoing_hooked[remote] = { mt = mtObj, old = oldNC }
+        GEnv.__rs_stats.outgoing = GEnv.__rs_stats.outgoing + 1
+        return true
+    end
+    return false
+end
+
+local function scanOutgoing()
+    for _, obj in ipairs(game:GetDescendants()) do
+        if obj:IsA("RemoteEvent") or obj:IsA("RemoteFunction") or obj:IsA("UnreliableRemoteEvent") then
+            pcall(tryHookOutgoingPerInstance, obj)
+        end
+    end
+end
+
+-- =====================================================================
+-- OPSI GLOBAL OUTGOING (manual, berisiko)
+-- =====================================================================
+GEnv.RS_ForceGlobalOutgoing = function(enable)
+    if not enable then
+        if GEnv.__rs_global_outgoing_installed and GEnv.__rs_global_old_nc then
+            pcall(setreadonly, gameMt, false)
+            pcall(function() rawset(gameMt, "__namecall", GEnv.__rs_global_old_nc) end)
+            pcall(setreadonly, gameMt, true)
+            GEnv.__rs_global_outgoing_installed = false
+            print("[RS] Global outgoing hook dilepas.")
+        end
+        return
+    end
+    if GEnv.__rs_global_outgoing_installed then
+        print("[RS] Global outgoing hook sudah aktif.")
+        return
+    end
+    if typeof(gameMt) ~= "table" then
+        warn("[RS] Metatable game tidak tersedia.")
+        return
+    end
+    local oldNC = gameMt.__namecall
+    if typeof(oldNC) ~= "function" then
+        warn("[RS] __namecall asli tidak ditemukan.")
+        return
+    end
+    warn("[RS] Memasang __namecall global. Risiko kick jika game anti-cheat.")
+    pcall(setreadonly, gameMt, false)
+    local ok = pcall(function()
+        rawset(gameMt, "__namecall", newcclosure(function(self, ...)
+            local okCaller, caller = pcall(checkcaller)
+            if okCaller and caller then return oldNC(self, ...) end
+            if GEnv.__rs_replaying then return oldNC(self, ...) end
+
+            pcall(function()
+                if typeof(self) ~= "Instance" then return end
+                local cls = self.ClassName
+                if cls ~= "RemoteEvent" and cls ~= "RemoteFunction" and cls ~= "UnreliableRemoteEvent" then return end
+                local method = getnamecallmethod()
+                if method ~= "FireServer" and method ~= "InvokeServer" then return end
+                if isListed(GEnv.__rs_blocklist, self.Name, self:GetFullName()) then
+                    GEnv.__rs_lastBlocked = true
+                    return
+                end
+                if isListed(GEnv.__rs_ignorelist, self.Name, self:GetFullName()) then return end
+                local args = table.pack(...)
+                recordCall(self, method, args, nil)
+            end)
+
+            if GEnv.__rs_lastBlocked then
+                GEnv.__rs_lastBlocked = nil
+                return nil
+            end
+            return oldNC(self, ...)
+        end))
+    end)
+    pcall(setreadonly, gameMt, true)
+    if ok then
+        GEnv.__rs_global_old_nc = oldNC
+        GEnv.__rs_global_outgoing_installed = true
+        print("[RS] Global outgoing hook terpasang. Lepas: RS_ForceGlobalOutgoing(false)")
+    else
+        warn("[RS] Gagal memasang global hook.")
+    end
+end
+
+-- =====================================================================
+-- REPLAY
+-- =====================================================================
+GEnv.ReplayEntry = function(entry, times, delaySec)
+    if typeof(entry) ~= "table" or typeof(entry.code) ~= "string" then return false end
+    if not HAS_LOADSTRING then
+        warn("[RS] loadstring tidak tersedia.")
+        return false
+    end
+    local count = math.clamp(tonumber(times) or 1, 1, 25)
+    local wait = math.max(tonumber(delaySec) or 0.05, 0.01)
+    task.spawn(function()
+        for _ = 1, count do
+            if not allowRate("replay:" .. tostring(entry.path), 20) then break end
+            GEnv.__rs_replaying = true
+            pcall(function()
+                local fn = loadstring(entry.code)
+                if typeof(fn) == "function" then fn() end
+            end)
+            GEnv.__rs_replaying = false
+            if count > 1 then task.wait(wait) end
+        end
+    end)
+    return true
+end
+
+-- =====================================================================
+-- SCAN LOOP
+-- =====================================================================
+local function fullScan()
+    GEnv.__rs_stats.scanned = 0
+    local n = 0
+    for _ in ipairs(game:GetDescendants()) do n = n + 1 end
+    GEnv.__rs_stats.scanned = n
+    pcall(scanIncoming)
+    pcall(scanOutgoing)
+end
+
+pcall(fullScan)
+
+task.spawn(function()
+    while GEnv.__rs_running do
+        task.wait(3)
+        if GEnv.__rs_running then
+            pcall(fullScan)
+        end
+    end
+end)
+
+-- =====================================================================
+-- API PUBLIK
+-- =====================================================================
+GEnv.RS_ViewLog = function(limit)
+    local n = #GEnv.__rs_history
+    local start = math.max(1, n - (limit or n) + 1)
+    for i = start, n do
+        local e = GEnv.__rs_history[i]
+        print(string.format("[%d] %s %s (%d) %s",
+            i, e.path, e.method, e.argCount, e.argsSerialized))
+    end
+end
+
+GEnv.RS_Block = function(nameOrPath, on)
+    GEnv.__rs_blocklist[nameOrPath] = (on ~= false) and true or nil
+end
+
+GEnv.RS_Ignore = function(nameOrPath, on)
+    GEnv.__rs_ignorelist[nameOrPath] = (on ~= false) and true or nil
+end
+
+GEnv.RS_Stats = function()
+    local s = GEnv.__rs_stats
+    print(string.format("[RS] scanned=%d incoming=%d outgoing=%d logged=%d",
+        s.scanned, s.incoming, s.outgoing, s.logged))
+    if GEnv.__rs_shared_mt_detected then
+        print("[RS] Metatable Instance bersifat SHARED.")
+        print("[RS] Outgoing per-instance tidak mungkin. Gunakan RS_ForceGlobalOutgoing(true) jika berani.")
+    end
+end
+
+GEnv.RS_Rescan = function()
+    pcall(fullScan)
+    GEnv.RS_Stats()
+end
+
+GEnv.__RS_Unload = function()
+    GEnv.__rs_running = false
+    for _, fn in ipairs(GEnv.__rs_unhookers) do pcall(fn) end
+    GEnv.__rs_unhookers = {}
+    GEnv.__rs_incoming_hooked = {}
+    for remote, info in pairs(GEnv.__rs_outgoing_hooked) do
+        pcall(setreadonly, info.mt, false)
+        pcall(function() rawset(info.mt, "__namecall", info.old) end)
+        pcall(setreadonly, info.mt, true)
+    end
+    GEnv.__rs_outgoing_hooked = {}
+    if GEnv.__rs_global_outgoing_installed then
+        GEnv.RS_ForceGlobalOutgoing(false)
+    end
+    print("[RS] Semua hook dilepas.")
+end
+
+-- =====================================================================
+-- INFORMASI AKHIR
+-- =====================================================================
+print("[RS] Aktif. Tidak ada __namecall global otomatis.")
+GEnv.RS_Stats()
+print("[RS] Perintah: RS_ViewLog(n) | RS_Block(name) | RS_Ignore(name) | RS_Rescan() | RS_Unload()")
+if GEnv.__rs_shared_mt_detected then
+    print("[RS] Incoming berjalan. Outgoing butuh RS_ForceGlobalOutgoing(true) — berisiko kick.")
+else
+    print("[RS] Incoming + outgoing per-instance berjalan.")
+end
