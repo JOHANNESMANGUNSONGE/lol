@@ -176,6 +176,9 @@ local deepCapture = tstate.deepCapture
 -- [DEPTH] deep context capture: stack + upvalues + constants dari fungsi
 -- pemanggil remote. Inti ClosureSpy/Upvalue/Constant Scanner, pcall-aman,
 -- executor API optional (degrade graceful ke ctx.ok=false).
+-- FIX: dibungkus function scope — local utk capture TIDAK makan budget
+-- local-variable main chunk (limit 200 di Luau/Roblox = penyebab GUI gagal load).
+local function buildDeepCapture()
 local function getUpvSafe(f, i)
 	local dbg = debug
 	local getUpv = (dbg and dbg.getupvalue) or getupvalue
@@ -275,6 +278,9 @@ local function captureDeepContext()
 	end
 	return ctx
 end
+return captureDeepContext
+end
+local captureDeepContext = buildDeepCapture()
 local pathMode = "dot";
 -- [PATCH TS-2] toUnicode dihapus: dead code (tidak pernah dipanggil).
 -- utf8.codes juga bisa throw pada string non-UTF8; quoteString sudah aman
@@ -1685,6 +1691,9 @@ CondHint.TextYAlignment = Enum.TextYAlignment.Top;
 
 -- [DEPTH GUI] Deep Trace panel — desain baru (dark + cyan, Font Code,
 -- UICorner, RichText rows, pill selector). Sengaja beda dari gaya TurtleSpy lama.
+-- FIX: instansi UI dibuat dalam function-scope agar tidak menambah local
+-- variables main chunk (limit 200 Luau — penyebab chunk gagal load).
+local function buildDeepUI()
 local DeepTraceFrame = Instance.new("Frame")
 local DeepTitle = Instance.new("TextLabel")
 local DeepSubtitle = Instance.new("TextLabel")
@@ -1811,6 +1820,19 @@ DeepBtn.Font = Enum.Font.SourceSans
 DeepBtn.Text = "Deep trace caller"
 DeepBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
 DeepBtn.TextSize = 14
+return {
+	DeepTraceFrame = DeepTraceFrame,
+	DeepSubtitle = DeepSubtitle,
+	DeepListScroll = DeepListScroll,
+	DeepStatus = DeepStatus,
+	DeepBtn = DeepBtn,
+	DeepPillStack = DeepPillStack,
+	DeepPillUps = DeepPillUps,
+	DeepPillCons = DeepPillCons,
+	DeepPillInfo = DeepPillInfo
+}
+end
+local Deep = buildDeepUI()
 
 FrameDivider.Name = "FrameDivider";
 FrameDivider.Parent = InfoFrame;
@@ -2925,6 +2947,17 @@ end)
 
 -- [DEPTH LOGIC] render deep context ke panel baru; RichText selalu ON
 -- (aman: teks di-escape dulu). Pill: STACK/UPVALUES/CONSTANTS/INFO.
+-- FIX: dibungkus function scope (limit 200 locals di main chunk Luau).
+local function initDeepLogic()
+local DeepTraceFrame = Deep.DeepTraceFrame
+local DeepSubtitle = Deep.DeepSubtitle
+local DeepListScroll = Deep.DeepListScroll
+local DeepStatus = Deep.DeepStatus
+local DeepBtn = Deep.DeepBtn
+local DeepPillStack = Deep.DeepPillStack
+local DeepPillUps = Deep.DeepPillUps
+local DeepPillCons = Deep.DeepPillCons
+local DeepPillInfo = Deep.DeepPillInfo
 local deepPillMode = "STACK"
 local function deepEscape(s)
 	s = tostring(s or "")
@@ -3059,6 +3092,8 @@ DeepPillInfo.MouseButton1Click:Connect(function()
 	deepSetPill("INFO")
 	refreshDeepPanel()
 end)
+end
+initDeepLogic()
 
 local function showCallsForRemote(remote, idx, button)
 	local function callTypeLabel(entry)
