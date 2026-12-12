@@ -1241,6 +1241,29 @@ ImageButton.Size = UDim2.new(0, 18, 0, 18);
 ImageButton.ZIndex = 9;
 ImageButton.Image = "rbxassetid://169476802";
 ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53);
+ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53);
+-- [PATCH VIS-A1] badge status MCP di Header — hasil diagnosis: bridge MCP
+-- jalan (18 helper) tapi TIDAK ditampilkan di GUI mana pun. Badge ini
+-- menampilkan status ON/OFF + jumlah aktivitas, klik = buka panel Activity.
+-- Dibuat dalam function-scope (limit 200 local main-chunk sudah tercapai).
+tstate.visBuildBadge = function()
+local MCPBadge = Instance.new("TextButton")
+MCPBadge.Name = "MCPBadge"
+MCPBadge.Parent = Header
+MCPBadge.Position = UDim2.new(0, 30, 0, 3)
+MCPBadge.Size = UDim2.new(0, 55, 0, 20)
+MCPBadge.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+MCPBadge.BorderColor3 = colorSettings.MainButtons.BorderColor
+MCPBadge.ZIndex = 12
+MCPBadge.Font = Enum.Font.SourceSans
+MCPBadge.Text = "MCP: ..."
+MCPBadge.TextColor3 = Color3.fromRGB(250, 251, 255)
+MCPBadge.TextSize = 13
+MCPBadge.Visible = false
+return MCPBadge
+end
+tstate.visMCPBadge = tstate.visBuildBadge()
+
 RemoteScrollFrame.Name = "RemoteScrollFrame";
 RemoteScrollFrame.Parent = mainFrame;
 RemoteScrollFrame.Active = true;
@@ -1370,10 +1393,30 @@ InfoButtonsScroll.Active = true;
 InfoButtonsScroll.BackgroundColor3 = colorSettings.Main.MainBackgroundColor;
 InfoButtonsScroll.BorderColor3 = colorSettings.Main.MainBackgroundColor;
 InfoButtonsScroll.Position = UDim2.new(0, 14, 0, 205);
-InfoButtonsScroll.Size = UDim2.new(0, 525, 0, 105);
+InfoButtonsScroll.Size = UDim2.new(0, 525, 0, 117); -- [PATCH VIS-B1] was 105 — tombol fitur butuh terlihat
 InfoButtonsScroll.ZIndex = 11;
 -- [PATCH 3] Canvas diperbesar untuk WhileLoop + Conditions/Hex/Deep
-InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 272);
+InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 262); -- [PATCH VIS-B11] grid kompak
+
+-- [PATCH VIS-B12] label indikator: beri tahu user tombol lain ada di bawah
+-- (function-scope; tidak menambah local main-chunk)
+tstate.visBuildHint = function()
+local MoreBtnsHint = Instance.new("TextLabel")
+MoreBtnsHint.Name = "MoreBtnsHint"
+MoreBtnsHint.Parent = InfoFrame
+MoreBtnsHint.BackgroundTransparency = 1
+MoreBtnsHint.Position = UDim2.new(0, 14, 0, 324)
+MoreBtnsHint.Size = UDim2.new(0, 525, 0, 14)
+MoreBtnsHint.ZIndex = 12
+MoreBtnsHint.Font = Enum.Font.SourceSans
+MoreBtnsHint.Text = "v more buttons below (scroll)"
+MoreBtnsHint.TextColor3 = Color3.fromRGB(127, 143, 166)
+MoreBtnsHint.TextSize = 11
+MoreBtnsHint.TextXAlignment = Enum.TextXAlignment.Left
+return MoreBtnsHint
+end
+tstate.visMoreBtnsHint = tstate.visBuildHint()
+
 InfoButtonsScroll.ScrollBarThickness = 6;
 InfoButtonsScroll.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Left;
 InfoButtonsScroll.ScrollBarImageColor3 = colorSettings.Main.ScrollBarImageColor;
@@ -1470,7 +1513,7 @@ tstate.SpamRemote.Name = "SpamRemote";
 tstate.SpamRemote.Parent = InfoButtonsScroll;
 tstate.SpamRemote.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 tstate.SpamRemote.BorderColor3 = colorSettings.MainButtons.BorderColor;
-tstate.SpamRemote.Position = UDim2.new(0, 10, 0, 136);
+tstate.SpamRemote.Position = UDim2.new(0, 10, 0, 110);
 tstate.SpamRemote.Size = UDim2.new(0, 248, 0, 22);
 tstate.SpamRemote.ZIndex = 15;
 tstate.SpamRemote.Font = Enum.Font.SourceSans;
@@ -1481,7 +1524,7 @@ tstate.SpamDelayBox.Name = "SpamDelayBox";
 tstate.SpamDelayBox.Parent = InfoButtonsScroll;
 tstate.SpamDelayBox.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 tstate.SpamDelayBox.BorderColor3 = colorSettings.MainButtons.BorderColor;
-tstate.SpamDelayBox.Position = UDim2.new(0, 267, 0, 136);
+tstate.SpamDelayBox.Position = UDim2.new(0, 267, 0, 110);
 tstate.SpamDelayBox.Size = UDim2.new(0, 248, 0, 22);
 tstate.SpamDelayBox.ZIndex = 15;
 tstate.SpamDelayBox.Font = Enum.Font.SourceSans;
@@ -1494,7 +1537,7 @@ tstate.SpamMode.Name = "SpamMode";
 tstate.SpamMode.Parent = InfoButtonsScroll;
 tstate.SpamMode.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 tstate.SpamMode.BorderColor3 = colorSettings.MainButtons.BorderColor;
-tstate.SpamMode.Position = UDim2.new(0, 10, 0, 162);
+tstate.SpamMode.Position = UDim2.new(0, 10, 0, 136);
 tstate.SpamMode.Size = UDim2.new(0, 505, 0, 22);
 tstate.SpamMode.ZIndex = 15;
 tstate.SpamMode.Font = Enum.Font.SourceSans;
@@ -1505,7 +1548,7 @@ ClientEventToggle.Name = "ClientEventToggle";
 ClientEventToggle.Parent = InfoButtonsScroll;
 ClientEventToggle.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 ClientEventToggle.BorderColor3 = colorSettings.MainButtons.BorderColor;
-ClientEventToggle.Position = UDim2.new(0, 10, 0, 110);
+ClientEventToggle.Position = UDim2.new(0, 10, 0, 188);
 ClientEventToggle.Size = UDim2.new(0, 248, 0, 22);
 ClientEventToggle.ZIndex = 15;
 ClientEventToggle.Font = Enum.Font.SourceSans;
@@ -1516,7 +1559,7 @@ PathModeBtn.Name = "PathModeBtn";
 PathModeBtn.Parent = InfoButtonsScroll;
 PathModeBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 PathModeBtn.BorderColor3 = colorSettings.MainButtons.BorderColor;
-PathModeBtn.Position = UDim2.new(0, 267, 0, 110);
+PathModeBtn.Position = UDim2.new(0, 267, 0, 188);
 PathModeBtn.Size = UDim2.new(0, 248, 0, 22);
 PathModeBtn.ZIndex = 15;
 PathModeBtn.Font = Enum.Font.SourceSans;
@@ -1529,7 +1572,7 @@ WhileLoop.Name = "WhileLoop";
 WhileLoop.Parent = InfoButtonsScroll;
 WhileLoop.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 WhileLoop.BorderColor3 = colorSettings.MainButtons.BorderColor;
-WhileLoop.Position = UDim2.new(0, 10, 0, 190);
+WhileLoop.Position = UDim2.new(0, 10, 0, 162);
 WhileLoop.Size = UDim2.new(0, 505, 0, 22);
 WhileLoop.ZIndex = 15;
 WhileLoop.Font = Enum.Font.SourceSans;
@@ -1542,7 +1585,7 @@ ConditionsBtn.Name = "ConditionsBtn";
 ConditionsBtn.Parent = InfoButtonsScroll;
 ConditionsBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 ConditionsBtn.BorderColor3 = colorSettings.MainButtons.BorderColor;
-ConditionsBtn.Position = UDim2.new(0, 10, 0, 216);
+ConditionsBtn.Position = UDim2.new(0, 10, 0, 214);
 ConditionsBtn.Size = UDim2.new(0, 248, 0, 22);
 ConditionsBtn.ZIndex = 15;
 ConditionsBtn.Font = Enum.Font.SourceSans;
@@ -1553,7 +1596,7 @@ HexStringsBtn.Name = "HexStringsBtn";
 HexStringsBtn.Parent = InfoButtonsScroll;
 HexStringsBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 HexStringsBtn.BorderColor3 = colorSettings.MainButtons.BorderColor;
-HexStringsBtn.Position = UDim2.new(0, 267, 0, 216);
+HexStringsBtn.Position = UDim2.new(0, 267, 0, 214);
 HexStringsBtn.Size = UDim2.new(0, 248, 0, 22);
 HexStringsBtn.ZIndex = 15;
 HexStringsBtn.Font = Enum.Font.SourceSans;
@@ -1689,6 +1732,87 @@ CondHint.TextWrapped = true;
 CondHint.TextXAlignment = Enum.TextXAlignment.Left;
 CondHint.TextYAlignment = Enum.TextYAlignment.Top;
 
+-- [PATCH VIS-A2] Panel aktivitas MCP — menampilkan tstate.mcpActivity
+-- (aksi record() dari seluruh helper bridge: ping/replay/fire/block/...).
+-- Gaya: sama seperti ConditionsFrame overlay (553x322 @ 207,0).
+-- Semua instance dalam function-scope (limit 200 local main-chunk).
+tstate.visBuildPanel = function()
+local MCPPanel = Instance.new("Frame")
+MCPPanel.Name = "MCPPanel"
+MCPPanel.Parent = mainFrame
+MCPPanel.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+MCPPanel.BorderColor3 = colorSettings.Main.MainBackgroundColor
+MCPPanel.Position = UDim2.new(0, 207, 0, 0)
+MCPPanel.Size = UDim2.new(0, 553, 0, 322)
+MCPPanel.ZIndex = 40
+MCPPanel.Visible = false
+local MCPPanelTitle = Instance.new("TextLabel")
+MCPPanelTitle.Name = "MCPPanelTitle"
+MCPPanelTitle.Parent = MCPPanel
+MCPPanelTitle.BackgroundColor3 = colorSettings.Main.HeaderColor
+MCPPanelTitle.BorderColor3 = colorSettings.Main.HeaderColor
+MCPPanelTitle.Size = UDim2.new(0, 553, 0, 26)
+MCPPanelTitle.ZIndex = 41
+MCPPanelTitle.Font = Enum.Font.SourceSans
+MCPPanelTitle.Text = "MCP Bridge Activity"
+MCPPanelTitle.TextColor3 = colorSettings.Main.HeaderTextColor
+MCPPanelTitle.TextSize = 17
+local MCPClose = Instance.new("TextButton")
+MCPClose.Name = "MCPClose"
+MCPClose.Parent = MCPPanel
+MCPClose.Position = UDim2.new(0, 529, 0, 2)
+MCPClose.Size = UDim2.new(0, 22, 0, 22)
+MCPClose.BackgroundColor3 = colorSettings.Main.HeaderColor
+MCPClose.BorderColor3 = colorSettings.Main.HeaderColor
+MCPClose.ZIndex = 41
+MCPClose.Font = Enum.Font.SourceSans
+MCPClose.Text = "X"
+MCPClose.TextColor3 = Color3.fromRGB(0, 0, 0)
+MCPClose.TextSize = 20
+local MCPListScroll = Instance.new("ScrollingFrame")
+MCPListScroll.Name = "MCPListScroll"
+MCPListScroll.Parent = MCPPanel
+MCPListScroll.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+MCPListScroll.BorderColor3 = colorSettings.Main.MainBackgroundColor
+MCPListScroll.Position = UDim2.new(0, 14, 0, 34)
+MCPListScroll.Size = UDim2.new(0, 525, 0, 250)
+MCPListScroll.ZIndex = 41
+MCPListScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+MCPListScroll.ScrollBarThickness = 6
+MCPListScroll.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Left
+local MCPRefresh = Instance.new("TextButton")
+MCPRefresh.Name = "MCPRefresh"
+MCPRefresh.Parent = MCPPanel
+MCPRefresh.Position = UDim2.new(0, 14, 0, 292)
+MCPRefresh.Size = UDim2.new(0, 120, 0, 22)
+MCPRefresh.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+MCPRefresh.BorderColor3 = colorSettings.MainButtons.BorderColor
+MCPRefresh.ZIndex = 41
+MCPRefresh.Font = Enum.Font.SourceSans
+MCPRefresh.Text = "Refresh"
+MCPRefresh.TextColor3 = Color3.fromRGB(250, 251, 255)
+MCPRefresh.TextSize = 14
+local MCPStat = Instance.new("TextLabel")
+MCPStat.Name = "MCPStat"
+MCPStat.Parent = MCPPanel
+MCPStat.Position = UDim2.new(0, 144, 0, 292)
+MCPStat.Size = UDim2.new(0, 395, 0, 22)
+MCPStat.BackgroundTransparency = 1
+MCPStat.ZIndex = 41
+MCPStat.Font = Enum.Font.SourceSans
+MCPStat.Text = ""
+MCPStat.TextColor3 = Color3.fromRGB(127, 143, 166)
+MCPStat.TextSize = 13
+MCPStat.TextXAlignment = Enum.TextXAlignment.Left
+return MCPPanel, MCPPanelTitle, MCPClose, MCPListScroll, MCPRefresh, MCPStat
+end
+do
+local _p, _t, _c, _l, _r, _s = tstate.visBuildPanel()
+tstate.visMCPPanel, tstate.visMCPPanelTitle, tstate.visMCPClose,
+		tstate.visMCPListScroll, tstate.visMCPRefresh, tstate.visMCPStat = _p, _t, _c, _l, _r, _s
+end
+
+
 -- [DEPTH GUI] Deep Trace panel — desain baru (dark + cyan, Font Code,
 -- UICorner, RichText rows, pill selector). Sengaja beda dari gaya TurtleSpy lama.
 -- FIX: instansi UI dibuat dalam function-scope agar tidak menambah local
@@ -1813,7 +1937,7 @@ DeepBtn.Name = "DeepBtn"
 DeepBtn.Parent = InfoButtonsScroll
 DeepBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
 DeepBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
-DeepBtn.Position = UDim2.new(0, 10, 0, 242)
+DeepBtn.Position = UDim2.new(0, 10, 0, 240)
 DeepBtn.Size = UDim2.new(0, 505, 0, 22)
 DeepBtn.ZIndex = 15
 DeepBtn.Font = Enum.Font.SourceSans
@@ -3126,6 +3250,28 @@ local function showCallsForRemote(remote, idx, button)
 		btn.Visible = true
 		btn.Position = UDim2.new(0, 10, 0, offset)
 		btn.Text = ("Call #%d [%s]"):format(i, callTypeLabel(data))
+		-- [PATCH VIS-D2] tombol Replay (via bridge MCP) di tiap baris call
+		local rp = Instance.new("TextButton")
+		rp.Name = "ReplayBtn"
+		rp.Position = UDim2.new(0, 470, 0, 0)
+		rp.Size = UDim2.new(0, 30, 0, 22)
+		rp.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+		rp.BorderColor3 = colorSettings.MainButtons.BorderColor
+		rp.ZIndex = 32
+		rp.Font = Enum.Font.SourceSans
+		rp.Text = "↻"
+		rp.TextColor3 = Color3.fromRGB(0, 209, 178)
+		rp.TextSize = 14
+		rp.Parent = btn
+		rp.MouseButton1Click:Connect(function()
+			local bridge = tstate.mcp
+			if type(bridge) == "table" and type(bridge.replay) == "function" then
+				local res = bridge.replay(idx, i, 1)
+				ButtonEffect(btn, res and res.ok and "Replayed!" or "Replay fail")
+			else
+				ButtonEffect(btn, "No MCP")
+			end
+		end)
 		btn.MouseButton1Click:Connect(function()
 			InfoHeaderText.Text = "Info: " .. remote.Name .. " #" .. i
 			lookingAt = remote
@@ -3258,6 +3404,24 @@ function addToList(event, remote, argsPack, results, callType)
 		rButton.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
 		if name then
 			rButton.RemoteName.Text = name
+		end
+		-- [PATCH VIS-C] badge "D" pada baris remote: deep context tersedia
+		do
+			local db = rButton:FindFirstChild("DeepBadge")
+			if not db then
+				db = Instance.new("TextLabel")
+				db.Name = "DeepBadge"
+				db.BackgroundTransparency = 1
+				db.Position = UDim2.new(0, 178, 0, 4)
+				db.Size = UDim2.new(0, 24, 0, 18)
+				db.ZIndex = 4
+				db.Font = Enum.Font.SourceSansBold
+				db.Text = "D"
+				db.TextColor3 = Color3.fromRGB(0, 209, 178)
+				db.TextSize = 14
+				db.Parent = rButton
+			end
+			db.Visible = (deepCapture == true)
 		end
 		if not event then
 			rButton.RemoteIcon.Image = functionImage
@@ -4395,6 +4559,131 @@ tstate.cleanup = function()
 		end)
 	end
 end;
+
+
+-- ============================================================
+-- [PATCH VIS-D] wiring tampilan fitur (function-scope: local limit 200):
+-- 1. MCPBadge (Header): status + klik = buka MCPPanel
+-- 2. refreshMCPPanel(): render tstate.mcpActivity ke MCPListScroll
+-- 3. MCPClose/Refresh handlers + poll badge tiap 2 dtk
+-- ============================================================
+tstate.visWire = function()
+local MCPBadge = tstate.visMCPBadge
+local MCPPanel = tstate.visMCPPanel
+local MCPPanelTitle = tstate.visMCPPanelTitle
+local MCPClose = tstate.visMCPClose
+local MCPListScroll = tstate.visMCPListScroll
+local MCPRefresh = tstate.visMCPRefresh
+local MCPStat = tstate.visMCPStat
+local function mcpBadgeUpdate()
+	if not (MCPBadge and tstate) then return end
+	local bridge = tstate.mcp
+	local act = tstate.mcpActivity
+	local n = (type(act) == "table") and #act or 0
+	if bridge and bridge.ready then
+		MCPBadge.Text = "MCP: ON"
+		MCPBadge.TextColor3 = Color3.fromRGB(76, 209, 55)
+	else
+		MCPBadge.Text = "MCP: OFF"
+		MCPBadge.TextColor3 = Color3.fromRGB(127, 143, 166)
+	end
+	MCPBadge.Text = MCPBadge.Text .. " " .. tostring(n)
+	MCPBadge.Visible = true
+end
+
+local function refreshMCPPanel()
+	if not MCPListScroll then return end
+	for _, c in MCPListScroll:GetChildren() do
+		if c:IsA("TextLabel") and c.Name == "MCPRow" then
+			c:Destroy()
+		end
+	end
+	local act = tstate.mcpActivity
+	if type(act) ~= "table" or #act == 0 then
+		local row = Instance.new("TextLabel")
+		row.Name = "MCPRow"
+		row.BackgroundTransparency = 1
+		row.Position = UDim2.new(0, 8, 0, 8)
+		row.Size = UDim2.new(0, 509, 0, 17)
+		row.ZIndex = 42
+		row.Font = Enum.Font.SourceSans
+		row.Text = "// belum ada aktivitas MCP — panggil helper (mis. TURTLESPY_MCP.ping())"
+		row.TextColor3 = Color3.fromRGB(127, 143, 166)
+		row.TextSize = 13
+		row.TextXAlignment = Enum.TextXAlignment.Left
+		row.Parent = MCPListScroll
+		MCPListScroll.CanvasSize = UDim2.new(0, 0, 0, 40)
+	else
+		local n = 8
+		local total = #act
+		local first = math.max(1, total - 50 + 1)
+		for i = first, total do
+			local it = act[i]
+			local row = Instance.new("TextLabel")
+			row.Name = "MCPRow"
+			row.BackgroundTransparency = 1
+			row.Position = UDim2.new(0, 8, 0, n)
+			row.Size = UDim2.new(0, 509, 0, 17)
+			row.ZIndex = 42
+			row.Font = Enum.Font.SourceSans
+			row.Text = string.format("[%d] %s %s%s",
+				it and it.t or 0,
+				tostring(it and it.action or "?"),
+				tostring(it and it.detail or ""),
+				(it and it.actor and it.actor ~= "" and (" @" .. tostring(it.actor)) or ""))
+			row.TextColor3 = Color3.fromRGB(250, 251, 255)
+			row.TextSize = 13
+			row.TextXAlignment = Enum.TextXAlignment.Left
+			row.Parent = MCPListScroll
+			n = n + 19
+		end
+		MCPListScroll.CanvasSize = UDim2.new(0, 0, 0, n + 8)
+	end
+	local stat = ""
+	do
+		local totalCalls = 0
+		for _, logs in remoteLogs do
+			totalCalls = totalCalls + #logs
+		end
+		stat = string.format("remotes: %d  |  calls: %d  |  incoming: %s  |  deepCapture: %s",
+			#remotes, totalCalls,
+			tostring(logClientEvents == true),
+			tostring(tstate.deepCapture == true))
+	end
+	if MCPStat then
+		MCPStat.Text = stat
+	end
+	if MCPPanel and MCPPanel.Visible then
+		MCPPanelTitle.Text = "MCP Bridge Activity (" .. tostring(#(tstate.mcpActivity or {})) .. ")"
+	end
+end
+
+MCPBadge.MouseButton1Click:Connect(function()
+	if not MCPPanel.Visible then
+		refreshMCPPanel()
+	end
+	MCPPanel.Visible = not MCPPanel.Visible
+end)
+
+MCPClose.MouseButton1Click:Connect(function()
+	MCPPanel.Visible = false
+end)
+
+MCPRefresh.MouseButton1Click:Connect(function()
+	refreshMCPPanel()
+end)
+
+-- hook record(): badge diperbarui oleh poll ringan di bawah (record adalah
+-- local di installTurtleSpyMCP sehingga tidak bisa di-hook langsung).
+task.spawn(function()
+	while true do
+		pcall(mcpBadgeUpdate)
+		task.wait(2)
+	end
+end)
+mcpBadgeUpdate()
+end
+tstate.visWire()
 
 -- Install MCP + bypass Adonis — dibungkus pcall agar script tetap
 -- jalan kalau ada error di environment tertentu
