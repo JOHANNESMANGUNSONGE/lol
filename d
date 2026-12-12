@@ -2229,6 +2229,26 @@ end)
 RemoteScrollFrame:GetPropertyChangedSignal("Visible"):Connect(function()
  if not RemoteScrollFrame.Visible then RemoteScrollFrame.Visible = true end
 end)
+mainFrame:GetPropertyChangedSignal("Position"):Connect(function()
+ local want = UDim2.new(0.5,-380,0.5,-207)
+ if mainFrame.Position ~= want then mainFrame.Position = want end
+end)
+RemoteScrollFrame:GetPropertyChangedSignal("Position"):Connect(function()
+ local want = UDim2.new(0,12,0,122)
+ if RemoteScrollFrame.Position ~= want then RemoteScrollFrame.Position = want end
+end)
+RemoteScrollFrame:GetPropertyChangedSignal("Size"):Connect(function()
+ local want = UDim2.new(0,261,0,281)
+ if RemoteScrollFrame.Size ~= want then RemoteScrollFrame.Size = want end
+end)
+InfoFrame:GetPropertyChangedSignal("Position"):Connect(function()
+ local want = UDim2.new(0,286,0,40)
+ if InfoFrame.Position ~= want then InfoFrame.Position = want end
+end)
+InfoFrame:GetPropertyChangedSignal("Size"):Connect(function()
+ local want = UDim2.new(0,474,0,375)
+ if InfoFrame.Size ~= want then InfoFrame.Size = want end
+end)
 end
 local function buildDeepUI()
 local DeepTraceFrame = Instance.new("Frame")
@@ -3811,7 +3831,6 @@ RemoteScrollFrame.ChildAdded:Connect(function(child)
 	end
 	local connection = child.MouseButton1Click:Connect(function()
 		InfoHeaderText.Text = "Info: " .. remote.Name
-		mainFrame.Size = UDim2.new(0, 760, 0, 35)
 		OpenInfoFrame.Text = "<"
 		InfoFrame.Visible = true
 		local list = remoteLogs[idx]
@@ -3918,12 +3937,7 @@ function addToList(event, remote, argsPack, results, callType)
 		if not event then
 			rButton.RemoteIcon.Image = functionImage
 		end
-		buttonOffset = buttonOffset + 35
-		rButton.Position = UDim2.new(0.0912, 0, 0, buttonOffset)
-		if #remotes > 8 then
-			scrollSizeOffset = scrollSizeOffset + 35
-			RemoteScrollFrame.CanvasSize = UDim2.new(0, 0, 0, scrollSizeOffset)
-		end
+		rButton.LayoutOrder = newIdx
 	else
 		local list = remoteLogs[i]
 		if not list then
