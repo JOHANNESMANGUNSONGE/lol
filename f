@@ -192,36 +192,61 @@ local function getUpvSafe(f, i)
 	return nil
 end
 local function captureDeepContext()
-	local ctx = { ok = false }
+	-- [PATCH KRITIK A] Deep Trace jujur:
+	-- * debug.info() Luau mengembalikan TUPLE dan format "fSlun" tidak valid
+	--   (resmi: s l n a f). Tangani kedua bentuk (tuple Luau / table Lua).
+	-- * caller harus punya env terbaca (fe ~= nil) — frame tanpa env DITOLAK.
+	-- * ctx.status jujur: OK/PARTIAL/FAIL sesuai kelengkapan hasil.
+	local ctx = { ok = false, status = "FAIL" }
 	local dbg = debug
 	local getInfo = (dbg and (dbg.info or dbg.getinfo)) or getinfo
 	if type(getInfo) ~= "function" then
+		ctx.status = "FAIL (no debug.info)"
 		return ctx
 	end
-	-- cari fungsi pemanggil: scan level 2..8, skip frame internal TurtleSpy
+	-- normalisasi hasil: tuple Luau -> {func, source, line, name}
+	local function callInfo(level)
+		local ok, a, b, c, d = pcall(getInfo, level, "fnSl")
+		if not ok then
+			return nil
+		end
+		if type(a) == "table" then
+			return a
+		end
+		-- tuple: f=func, n=name, s=source, l=line
+		return { func = a, name = b, source = c, short_src = c, currentline = d }
+	end
+	-- cari fungsi pemanggil: level 2..10, pilih frame TERDALAM yang valid;
+	-- frame WAJIB punya env terbaca & bukan script TurtleSpy sendiri.
 	local selfScript = rawget(getfenv and getfenv(2) or {}, "script")
 	local caller, cinfo
-	for level = 2, 8 do
-		local ok, info = pcall(getInfo, level, "fSlun")
-		if not ok or type(info) ~= "table" then
+	for level = 2, 10 do
+		local info = callInfo(level)
+		if not info then
 			break
 		end
 		local f = info.func
 		if type(f) == "function" then
-			local fe = getfenv and (select(2, pcall(getfenv, f))) or nil
-			local fScript = fe and rawget(fe, "script") or nil
-			if fScript ~= selfScript or fe == nil then
-				caller = f
-				cinfo = info
-				break
+			local okFe, eFe = pcall(getfenv, f)
+			local feCand = (okFe and eFe) or nil
+			if feCand ~= nil then
+				local fScript = rawget(feCand, "script") or nil
+				if fScript ~= selfScript then
+					caller = f
+					cinfo = info
+				end
 			end
 		end
 	end
 	if type(caller) ~= "function" then
+		ctx.status = "FAIL (caller not identified)"
 		return ctx
 	end
-	ctx.ok = true
-	ctx.source = cinfo.short_src or cinfo.source
+	-- [PATCH KRITIK D2h] simpan fungsi caller utk CLOSURE view (getprotos)
+	ctx.caller = caller
+	-- [KRITIK A3] ok hanya jika identitas caller + source didapat
+	ctx.ok = (cinfo.source or cinfo.short_src) ~= nil
+	ctx.source = cinfo.short_src or cinfo.source or "?"
 	ctx.line = cinfo.currentline or -1
 	ctx.name = (cinfo.name and cinfo.name ~= "") and cinfo.name or cinfo.what or "anonymous"
 	-- upvalues: executor bulk API (getupvalues) atau debug.getupvalue loop.
@@ -235,7 +260,7 @@ local function captureDeepContext()
 				if k ~= "env" and k ~= "_ENV" then
 					ups[#ups + 1] = { name = tostring(k), value = v }
 				end
-				if #ups >= 40 then
+				if #ups >= 60 then
 					break
 				end
 			end
@@ -258,11 +283,13 @@ local function captureDeepContext()
 		local ok, cons = pcall(getconstants, caller)
 		if ok and type(cons) == "table" then
 			local cl = {}
-			for i = 1, math.min(#cons, 64) do
+			for i = 1, math.min(#cons, 96) do
 				local c = cons[i]
 				local tc = type(c)
 				if tc == "string" or tc == "number" or tc == "boolean" then
 					cl[#cl + 1] = c
+				elseif tc == "userdata" or tc == "table" then
+					cl[#cl + 1] = tostring(c)
 				end
 			end
 		ctx.constants = cl
@@ -273,8 +300,18 @@ local function captureDeepContext()
 	if type(tb) == "function" then
 		local ok, text = pcall(tb, "", 2)
 		if ok and type(text) == "string" then
-			ctx.stack = text:sub(1, 1600)
+			ctx.stack = text:sub(1, 4000)
 		end
+	end
+	-- [KRITIK A3] status jujur berdasarkan kelengkapan hasil, bukan sekadar
+	-- caller ditemukan: PARTIAL bila ada bagian yang gagal/terbatas.
+	local haveUps = (ctx.upvalues and #ctx.upvalues > 0) or false
+	local haveCons = (ctx.constants and #ctx.constants > 0) or false
+	local haveStack = type(ctx.stack) == "string"
+	if ctx.ok and haveUps and haveCons and haveStack then
+		ctx.status = "OK"
+	elseif ctx.ok then
+		ctx.status = "PARTIAL (upv=" .. tostring(haveUps) .. " cons=" .. tostring(haveCons) .. " stack=" .. tostring(haveStack) .. ")"
 	end
 	return ctx
 end
@@ -286,6 +323,22 @@ local pathMode = "dot";
 -- utf8.codes juga bisa throw pada string non-UTF8; quoteString sudah aman
 -- handle byte non-ASCII via escape \%03d.
 local isA = game.IsA;
+-- [PATCH KRITIK C5] referensi native :Fire/:Invoke Bindable utk hooking.
+-- Diambil dari instance dummy; gagal -> hook Bindable dinonaktifkan aman.
+-- Disimpan di tstate (zero local main-chunk).
+tstate.visBindables = tstate.visBindables or {}
+tstate.visBindables.baseFire = (function()
+	local ok, r = pcall(function()
+		return Instance.new("BindableEvent").Fire
+	end)
+	return ok and r or nil
+end)()
+tstate.visBindables.baseInvoke = (function()
+	local ok, r = pcall(function()
+		return Instance.new("BindableFunction").Invoke
+	end)
+	return ok and r or nil
+end)()
 local clone = game.Clone;
 local hookClone = clonefunction or function(fn)
 	return fn
@@ -1139,6 +1192,8 @@ local function refreshBrowserList(filter)
 			btn.Position = UDim2.new(0, 17, 0, browsedButtonOffset)
 			if r:IsA("RemoteEvent") or r:IsA("UnreliableRemoteEvent") then
 				btn.RemoteIcon2.Image = eventImage
+			elseif r:IsA("BindableEvent") or r:IsA("BindableFunction") then
+				btn.RemoteIcon2.Image = eventImage
 			else
 				btn.RemoteIcon2.Image = functionImage
 			end
@@ -1241,6 +1296,29 @@ ImageButton.Size = UDim2.new(0, 18, 0, 18);
 ImageButton.ZIndex = 9;
 ImageButton.Image = "rbxassetid://169476802";
 ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53);
+ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53);
+-- [PATCH VIS-A1] badge status MCP di Header — hasil diagnosis: bridge MCP
+-- jalan (18 helper) tapi TIDAK ditampilkan di GUI mana pun. Badge ini
+-- menampilkan status ON/OFF + jumlah aktivitas, klik = buka panel Activity.
+-- Dibuat dalam function-scope (limit 200 local main-chunk sudah tercapai).
+tstate.visBuildBadge = function()
+local MCPBadge = Instance.new("TextButton")
+MCPBadge.Name = "MCPBadge"
+MCPBadge.Parent = Header
+MCPBadge.Position = UDim2.new(0, 30, 0, 3)
+MCPBadge.Size = UDim2.new(0, 55, 0, 20)
+MCPBadge.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+MCPBadge.BorderColor3 = colorSettings.MainButtons.BorderColor
+MCPBadge.ZIndex = 12
+MCPBadge.Font = Enum.Font.SourceSans
+MCPBadge.Text = "MCP: ..."
+MCPBadge.TextColor3 = Color3.fromRGB(250, 251, 255)
+MCPBadge.TextSize = 13
+MCPBadge.Visible = false
+return MCPBadge
+end
+tstate.visMCPBadge = tstate.visBuildBadge()
+
 RemoteScrollFrame.Name = "RemoteScrollFrame";
 RemoteScrollFrame.Parent = mainFrame;
 RemoteScrollFrame.Active = true;
@@ -1370,10 +1448,30 @@ InfoButtonsScroll.Active = true;
 InfoButtonsScroll.BackgroundColor3 = colorSettings.Main.MainBackgroundColor;
 InfoButtonsScroll.BorderColor3 = colorSettings.Main.MainBackgroundColor;
 InfoButtonsScroll.Position = UDim2.new(0, 14, 0, 205);
-InfoButtonsScroll.Size = UDim2.new(0, 525, 0, 105);
+InfoButtonsScroll.Size = UDim2.new(0, 525, 0, 117); -- [PATCH VIS-B1] was 105 — tombol fitur butuh terlihat
 InfoButtonsScroll.ZIndex = 11;
 -- [PATCH 3] Canvas diperbesar untuk WhileLoop + Conditions/Hex/Deep
-InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 272);
+InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 284); -- [PATCH VIS-B11] grid kompak + Bindable/ScriptInfo rows
+
+-- [PATCH VIS-B12] label indikator: beri tahu user tombol lain ada di bawah
+-- (function-scope; tidak menambah local main-chunk)
+tstate.visBuildHint = function()
+local MoreBtnsHint = Instance.new("TextLabel")
+MoreBtnsHint.Name = "MoreBtnsHint"
+MoreBtnsHint.Parent = InfoFrame
+MoreBtnsHint.BackgroundTransparency = 1
+MoreBtnsHint.Position = UDim2.new(0, 14, 0, 324)
+MoreBtnsHint.Size = UDim2.new(0, 525, 0, 14)
+MoreBtnsHint.ZIndex = 12
+MoreBtnsHint.Font = Enum.Font.SourceSans
+MoreBtnsHint.Text = "v more buttons below (scroll)"
+MoreBtnsHint.TextColor3 = Color3.fromRGB(127, 143, 166)
+MoreBtnsHint.TextSize = 11
+MoreBtnsHint.TextXAlignment = Enum.TextXAlignment.Left
+return MoreBtnsHint
+end
+tstate.visMoreBtnsHint = tstate.visBuildHint()
+
 InfoButtonsScroll.ScrollBarThickness = 6;
 InfoButtonsScroll.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Left;
 InfoButtonsScroll.ScrollBarImageColor3 = colorSettings.Main.ScrollBarImageColor;
@@ -1470,7 +1568,7 @@ tstate.SpamRemote.Name = "SpamRemote";
 tstate.SpamRemote.Parent = InfoButtonsScroll;
 tstate.SpamRemote.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 tstate.SpamRemote.BorderColor3 = colorSettings.MainButtons.BorderColor;
-tstate.SpamRemote.Position = UDim2.new(0, 10, 0, 136);
+tstate.SpamRemote.Position = UDim2.new(0, 10, 0, 110);
 tstate.SpamRemote.Size = UDim2.new(0, 248, 0, 22);
 tstate.SpamRemote.ZIndex = 15;
 tstate.SpamRemote.Font = Enum.Font.SourceSans;
@@ -1481,7 +1579,7 @@ tstate.SpamDelayBox.Name = "SpamDelayBox";
 tstate.SpamDelayBox.Parent = InfoButtonsScroll;
 tstate.SpamDelayBox.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 tstate.SpamDelayBox.BorderColor3 = colorSettings.MainButtons.BorderColor;
-tstate.SpamDelayBox.Position = UDim2.new(0, 267, 0, 136);
+tstate.SpamDelayBox.Position = UDim2.new(0, 267, 0, 110);
 tstate.SpamDelayBox.Size = UDim2.new(0, 248, 0, 22);
 tstate.SpamDelayBox.ZIndex = 15;
 tstate.SpamDelayBox.Font = Enum.Font.SourceSans;
@@ -1494,7 +1592,7 @@ tstate.SpamMode.Name = "SpamMode";
 tstate.SpamMode.Parent = InfoButtonsScroll;
 tstate.SpamMode.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 tstate.SpamMode.BorderColor3 = colorSettings.MainButtons.BorderColor;
-tstate.SpamMode.Position = UDim2.new(0, 10, 0, 162);
+tstate.SpamMode.Position = UDim2.new(0, 10, 0, 136);
 tstate.SpamMode.Size = UDim2.new(0, 505, 0, 22);
 tstate.SpamMode.ZIndex = 15;
 tstate.SpamMode.Font = Enum.Font.SourceSans;
@@ -1505,7 +1603,7 @@ ClientEventToggle.Name = "ClientEventToggle";
 ClientEventToggle.Parent = InfoButtonsScroll;
 ClientEventToggle.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 ClientEventToggle.BorderColor3 = colorSettings.MainButtons.BorderColor;
-ClientEventToggle.Position = UDim2.new(0, 10, 0, 110);
+ClientEventToggle.Position = UDim2.new(0, 10, 0, 188);
 ClientEventToggle.Size = UDim2.new(0, 248, 0, 22);
 ClientEventToggle.ZIndex = 15;
 ClientEventToggle.Font = Enum.Font.SourceSans;
@@ -1516,7 +1614,7 @@ PathModeBtn.Name = "PathModeBtn";
 PathModeBtn.Parent = InfoButtonsScroll;
 PathModeBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 PathModeBtn.BorderColor3 = colorSettings.MainButtons.BorderColor;
-PathModeBtn.Position = UDim2.new(0, 267, 0, 110);
+PathModeBtn.Position = UDim2.new(0, 267, 0, 188);
 PathModeBtn.Size = UDim2.new(0, 248, 0, 22);
 PathModeBtn.ZIndex = 15;
 PathModeBtn.Font = Enum.Font.SourceSans;
@@ -1529,7 +1627,7 @@ WhileLoop.Name = "WhileLoop";
 WhileLoop.Parent = InfoButtonsScroll;
 WhileLoop.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 WhileLoop.BorderColor3 = colorSettings.MainButtons.BorderColor;
-WhileLoop.Position = UDim2.new(0, 10, 0, 190);
+WhileLoop.Position = UDim2.new(0, 10, 0, 162);
 WhileLoop.Size = UDim2.new(0, 505, 0, 22);
 WhileLoop.ZIndex = 15;
 WhileLoop.Font = Enum.Font.SourceSans;
@@ -1542,7 +1640,7 @@ ConditionsBtn.Name = "ConditionsBtn";
 ConditionsBtn.Parent = InfoButtonsScroll;
 ConditionsBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 ConditionsBtn.BorderColor3 = colorSettings.MainButtons.BorderColor;
-ConditionsBtn.Position = UDim2.new(0, 10, 0, 216);
+ConditionsBtn.Position = UDim2.new(0, 10, 0, 214);
 ConditionsBtn.Size = UDim2.new(0, 248, 0, 22);
 ConditionsBtn.ZIndex = 15;
 ConditionsBtn.Font = Enum.Font.SourceSans;
@@ -1553,7 +1651,7 @@ HexStringsBtn.Name = "HexStringsBtn";
 HexStringsBtn.Parent = InfoButtonsScroll;
 HexStringsBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor;
 HexStringsBtn.BorderColor3 = colorSettings.MainButtons.BorderColor;
-HexStringsBtn.Position = UDim2.new(0, 267, 0, 216);
+HexStringsBtn.Position = UDim2.new(0, 267, 0, 214);
 HexStringsBtn.Size = UDim2.new(0, 248, 0, 22);
 HexStringsBtn.ZIndex = 15;
 HexStringsBtn.Font = Enum.Font.SourceSans;
@@ -1689,6 +1787,159 @@ CondHint.TextWrapped = true;
 CondHint.TextXAlignment = Enum.TextXAlignment.Left;
 CondHint.TextYAlignment = Enum.TextYAlignment.Top;
 
+-- [PATCH VIS-A2] Panel aktivitas MCP — menampilkan tstate.mcpActivity
+-- (aksi record() dari seluruh helper bridge: ping/replay/fire/block/...).
+-- Gaya: sama seperti ConditionsFrame overlay (553x322 @ 207,0).
+-- Semua instance dalam function-scope (limit 200 local main-chunk).
+tstate.visBuildPanel = function()
+local MCPPanel = Instance.new("Frame")
+MCPPanel.Name = "MCPPanel"
+MCPPanel.Parent = mainFrame
+MCPPanel.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+MCPPanel.BorderColor3 = colorSettings.Main.MainBackgroundColor
+MCPPanel.Position = UDim2.new(0, 207, 0, 0)
+MCPPanel.Size = UDim2.new(0, 553, 0, 322)
+MCPPanel.ZIndex = 40
+MCPPanel.Visible = false
+local MCPPanelTitle = Instance.new("TextLabel")
+MCPPanelTitle.Name = "MCPPanelTitle"
+MCPPanelTitle.Parent = MCPPanel
+MCPPanelTitle.BackgroundColor3 = colorSettings.Main.HeaderColor
+MCPPanelTitle.BorderColor3 = colorSettings.Main.HeaderColor
+MCPPanelTitle.Size = UDim2.new(0, 553, 0, 26)
+MCPPanelTitle.ZIndex = 41
+MCPPanelTitle.Font = Enum.Font.SourceSans
+MCPPanelTitle.Text = "MCP Bridge Activity"
+MCPPanelTitle.TextColor3 = colorSettings.Main.HeaderTextColor
+MCPPanelTitle.TextSize = 17
+local MCPClose = Instance.new("TextButton")
+MCPClose.Name = "MCPClose"
+MCPClose.Parent = MCPPanel
+MCPClose.Position = UDim2.new(0, 529, 0, 2)
+MCPClose.Size = UDim2.new(0, 22, 0, 22)
+MCPClose.BackgroundColor3 = colorSettings.Main.HeaderColor
+MCPClose.BorderColor3 = colorSettings.Main.HeaderColor
+MCPClose.ZIndex = 41
+MCPClose.Font = Enum.Font.SourceSans
+MCPClose.Text = "X"
+MCPClose.TextColor3 = Color3.fromRGB(0, 0, 0)
+MCPClose.TextSize = 20
+local MCPListScroll = Instance.new("ScrollingFrame")
+MCPListScroll.Name = "MCPListScroll"
+MCPListScroll.Parent = MCPPanel
+MCPListScroll.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+MCPListScroll.BorderColor3 = colorSettings.Main.MainBackgroundColor
+MCPListScroll.Position = UDim2.new(0, 14, 0, 34)
+MCPListScroll.Size = UDim2.new(0, 525, 0, 250)
+MCPListScroll.ZIndex = 41
+MCPListScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+MCPListScroll.ScrollBarThickness = 6
+MCPListScroll.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Left
+local MCPRefresh = Instance.new("TextButton")
+MCPRefresh.Name = "MCPRefresh"
+MCPRefresh.Parent = MCPPanel
+MCPRefresh.Position = UDim2.new(0, 14, 0, 292)
+MCPRefresh.Size = UDim2.new(0, 120, 0, 22)
+MCPRefresh.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+MCPRefresh.BorderColor3 = colorSettings.MainButtons.BorderColor
+MCPRefresh.ZIndex = 41
+MCPRefresh.Font = Enum.Font.SourceSans
+MCPRefresh.Text = "Refresh"
+MCPRefresh.TextColor3 = Color3.fromRGB(250, 251, 255)
+MCPRefresh.TextSize = 14
+local MCPStat = Instance.new("TextLabel")
+MCPStat.Name = "MCPStat"
+MCPStat.Parent = MCPPanel
+MCPStat.Position = UDim2.new(0, 144, 0, 292)
+MCPStat.Size = UDim2.new(0, 395, 0, 22)
+MCPStat.BackgroundTransparency = 1
+MCPStat.ZIndex = 41
+MCPStat.Font = Enum.Font.SourceSans
+MCPStat.Text = ""
+MCPStat.TextColor3 = Color3.fromRGB(127, 143, 166)
+MCPStat.TextSize = 13
+MCPStat.TextXAlignment = Enum.TextXAlignment.Left
+return MCPPanel, MCPPanelTitle, MCPClose, MCPListScroll, MCPRefresh, MCPStat
+end
+do
+local _p, _t, _c, _l, _r, _s = tstate.visBuildPanel()
+tstate.visMCPPanel, tstate.visMCPPanelTitle, tstate.visMCPClose,
+		tstate.visMCPListScroll, tstate.visMCPRefresh, tstate.visMCPStat = _p, _t, _c, _l, _r, _s
+end
+
+-- [PATCH KRITIK D1] Script Info panel — informasi script pemanggil dari
+-- remote terpilih: path, class, source/decompile availability.
+-- JUJUR: ini info caller-reference (remoteScripts[]), bukan Script Scanner
+-- penuh yang memindai seluruh script di game.
+tstate.visBuildScriptPanel = function()
+local panel = Instance.new("Frame")
+panel.Name = "ScriptInfoPanel"
+panel.Parent = mainFrame
+panel.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+panel.BorderColor3 = colorSettings.Main.MainBackgroundColor
+panel.Position = UDim2.new(0, 207, 0, 0)
+panel.Size = UDim2.new(0, 553, 0, 322)
+panel.ZIndex = 43
+panel.Visible = false
+local title = Instance.new("TextLabel")
+title.Name = "ScriptInfoTitle"
+title.Parent = panel
+title.BackgroundColor3 = colorSettings.Main.HeaderColor
+title.BorderColor3 = colorSettings.Main.HeaderColor
+title.Size = UDim2.new(0, 553, 0, 26)
+title.ZIndex = 44
+title.Font = Enum.Font.SourceSans
+title.Text = "Script Info (caller of selected remote)"
+title.TextColor3 = colorSettings.Main.HeaderTextColor
+title.TextSize = 17
+local close = Instance.new("TextButton")
+close.Name = "ScriptInfoClose"
+close.Parent = panel
+close.Position = UDim2.new(0, 529, 0, 2)
+close.Size = UDim2.new(0, 22, 0, 22)
+close.BackgroundColor3 = colorSettings.Main.HeaderColor
+close.BorderColor3 = colorSettings.Main.HeaderColor
+close.ZIndex = 44
+close.Font = Enum.Font.SourceSans
+close.Text = "X"
+close.TextColor3 = Color3.fromRGB(0, 0, 0)
+close.TextSize = 20
+local listScroll = Instance.new("ScrollingFrame")
+listScroll.Name = "ScriptInfoList"
+listScroll.Parent = panel
+listScroll.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
+listScroll.BorderColor3 = colorSettings.Main.MainBackgroundColor
+listScroll.Position = UDim2.new(0, 14, 0, 34)
+listScroll.Size = UDim2.new(0, 525, 0, 276)
+listScroll.ZIndex = 44
+listScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+listScroll.ScrollBarThickness = 6
+listScroll.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Left
+local note = Instance.new("TextLabel")
+note.Name = "ScriptInfoNote"
+note.Parent = panel
+note.BackgroundTransparency = 1
+note.Position = UDim2.new(0, 14, 0, 312)
+note.Size = UDim2.new(0, 525, 0, 12)
+note.ZIndex = 44
+note.Font = Enum.Font.SourceSans
+note.Text = "// script info = caller reference only (bukan full Script Scanner)"
+note.TextColor3 = Color3.fromRGB(127, 143, 166)
+note.TextSize = 11
+note.TextXAlignment = Enum.TextXAlignment.Left
+close.MouseButton1Click:Connect(function()
+	panel.Visible = false
+	InfoFrame.Visible = true
+end)
+return panel, listScroll
+end
+do
+local _pn, _ls = tstate.visBuildScriptPanel()
+tstate.visScriptPanel, tstate.visScriptList = _pn, _ls
+end
+
+
+
 -- [DEPTH GUI] Deep Trace panel — desain baru (dark + cyan, Font Code,
 -- UICorner, RichText rows, pill selector). Sengaja beda dari gaya TurtleSpy lama.
 -- FIX: instansi UI dibuat dalam function-scope agar tidak menambah local
@@ -1703,6 +1954,7 @@ local DeepPillStack = Instance.new("TextButton")
 local DeepPillUps = Instance.new("TextButton")
 local DeepPillCons = Instance.new("TextButton")
 local DeepPillInfo = Instance.new("TextButton")
+local DeepPillClosure = Instance.new("TextButton")
 local DeepListScroll = Instance.new("ScrollingFrame")
 local DeepStatus = Instance.new("TextLabel")
 local DeepBtn = Instance.new("TextButton")
@@ -1764,7 +2016,10 @@ local pillDefs = {
 	{ obj = DeepPillStack, label = "STACK", off = 0, w = 80 },
 	{ obj = DeepPillUps, label = "UPVALUES", off = 86, w = 100 },
 	{ obj = DeepPillCons, label = "CONSTANTS", off = 192, w = 110 },
-	{ obj = DeepPillInfo, label = "INFO", off = 308, w = 70 }
+	{ obj = DeepPillInfo, label = "INFO", off = 308, w = 70 },
+	-- [PATCH KRITIK D2] ClosureSpy jujur: pill CLOSURE menampilkan ringkasan
+	-- closure caller (upv + cons + proto count bila getprotos tersedia).
+	{ obj = DeepPillClosure, label = "CLOSURE", off = 384, w = 90 }
 }
 for _, p in pillDefs do
 	local btn = p.obj
@@ -1813,13 +2068,26 @@ DeepBtn.Name = "DeepBtn"
 DeepBtn.Parent = InfoButtonsScroll
 DeepBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
 DeepBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
-DeepBtn.Position = UDim2.new(0, 10, 0, 242)
+DeepBtn.Position = UDim2.new(0, 10, 0, 240)
 DeepBtn.Size = UDim2.new(0, 505, 0, 22)
 DeepBtn.ZIndex = 15
 DeepBtn.Font = Enum.Font.SourceSans
 DeepBtn.Text = "Deep trace caller"
 DeepBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
 DeepBtn.TextSize = 14
+-- [PATCH KRITIK D3] tombol Script info: tampilkan panel info script pemanggil
+local ScriptInfoBtn = Instance.new("TextButton")
+ScriptInfoBtn.Name = "ScriptInfoBtn"
+ScriptInfoBtn.Parent = InfoButtonsScroll
+ScriptInfoBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+ScriptInfoBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
+ScriptInfoBtn.Position = UDim2.new(0, 267, 0, 262)
+ScriptInfoBtn.Size = UDim2.new(0, 248, 0, 22)
+ScriptInfoBtn.ZIndex = 15
+ScriptInfoBtn.Font = Enum.Font.SourceSans
+ScriptInfoBtn.Text = "Script info"
+ScriptInfoBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
+ScriptInfoBtn.TextSize = 14
 return {
 	DeepTraceFrame = DeepTraceFrame,
 	DeepSubtitle = DeepSubtitle,
@@ -1830,7 +2098,8 @@ return {
 	DeepPillStack = DeepPillStack,
 	DeepPillUps = DeepPillUps,
 	DeepPillCons = DeepPillCons,
-	DeepPillInfo = DeepPillInfo
+	DeepPillInfo = DeepPillInfo,
+	DeepPillClosure = DeepPillClosure
 }
 end
 local Deep = buildDeepUI()
@@ -2241,6 +2510,25 @@ end;
 local function isRemoteInstance(obj)
 	return typeof(obj) == "Instance" and (isRemoteEvent(obj) or isA(obj, "RemoteFunction"))
 end
+-- [PATCH KRITIK C1] BindableEvent/BindableFunction = komunikasi ANTAR-SCRIPT
+-- lokal (bukan client-server). TurtleSpy sebelumnya RemoteSpy murni; kini
+-- Bindable dideteksi & bisa dipantau (toggle ON/OFF, default ON).
+-- Function-scope via tstate (limit 200 local main-chunk sudah penuh).
+tstate.visBindables = tstate.visBindables or {}
+tstate.visBindables.isBindableEvent = function(obj)
+	return isA(obj, "BindableEvent")
+end
+tstate.visBindables.isBindableFunction = function(obj)
+	return isA(obj, "BindableFunction")
+end
+tstate.visBindables.isBindableInstance = function(obj)
+	return typeof(obj) == "Instance"
+		and (tstate.visBindables.isBindableEvent(obj) or tstate.visBindables.isBindableFunction(obj))
+end
+if tstate.bindableScan == nil then
+	tstate.bindableScan = true
+end
+tstate.visBindables.scan = tstate.bindableScan
 
 -- [PATCH 10] QueryDescendants kompatibilitas + fallback GetDescendants
 local function getRemoteInstances()
@@ -2256,7 +2544,9 @@ local function getRemoteInstances()
 		if ok then list = result end
 	end
 	for _, v in list or {} do
-		if isRemoteInstance(v) and not seen[v] then
+		local match = isRemoteInstance(v)
+			or (tstate.bindableScan and tstate.visBindables and tstate.visBindables.isBindableInstance(v))
+		if match and not seen[v] then
 			seen[v] = true
 			out[#out + 1] = v
 		end
@@ -2273,6 +2563,9 @@ local lookingAt
 local lookingAtArgs
 local lookingAtButton
 local lookingAtIsClientEvent
+-- [PATCH KRITIK A4] konteks deep PER-CALL: call yang DIPILIH user, bukan
+-- selalu call terbaru. Disimpan di tstate (limit local main-chunk penuh).
+tstate.visLookingAtCallIdx = tstate.visLookingAtCallIdx
 local callLocked = false
 tstate.spamRemote = {
 	modes = { "RenderStepped", "PreSimulation", "Heartbeat" },
@@ -2960,6 +3253,7 @@ local DeepPillStack = Deep.DeepPillStack
 local DeepPillUps = Deep.DeepPillUps
 local DeepPillCons = Deep.DeepPillCons
 local DeepPillInfo = Deep.DeepPillInfo
+local DeepPillClosure = Deep.DeepPillClosure
 local deepPillMode = "STACK"
 local function deepEscape(s)
 	s = tostring(s or "")
@@ -2988,6 +3282,7 @@ local function deepSetPill(mode)
 	deepPillMode = mode
 	DeepPillStack.TextColor3 = (mode == "STACK") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 	DeepPillUps.TextColor3 = (mode == "UPVALUES") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
+	DeepPillClosure.TextColor3 = (mode == "CLOSURE") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 	DeepPillCons.TextColor3 = (mode == "CONSTANTS") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 	DeepPillInfo.TextColor3 = (mode == "INFO") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 end
@@ -3000,8 +3295,10 @@ local function refreshDeepPanel()
 	if remote then
 		local idx = table.find(remotes, remote)
 		local list = idx and remoteLogs[idx] or nil
-		local last = list and list[#list] or nil
-		ctx = last and last.deep or nil
+		-- [PATCH KRITIK A4] PER-CALL: pakai call yang dipilih; fallback
+		-- terakhir hanya bila belum pernah memilih call.
+		local wanted = list and (tstate.visLookingAtCallIdx and list[tstate.visLookingAtCallIdx] or list[#list]) or nil
+		ctx = wanted and wanted.deep or nil
 	end
 	if not ctx then
 		deepRow(DeepListScroll, 8, "// no deep context on latest call — enable & fire remote")
@@ -3009,6 +3306,8 @@ local function refreshDeepPanel()
 		DeepStatus.Text = "ctx: none"
 		return
 	end
+	-- [PATCH KRITIK D2i] fungsi caller utk view CLOSURE (bisa nil)
+	local callerOfCtx = type(ctx.caller) == "function" and ctx.caller or nil
 	local n = 8
 	if deepPillMode == "INFO" then
 		deepRow(DeepListScroll, n, nil, string.format('<font color="#00D1B2">%s</font> @ %s:%d', deepEscape(ctx.name), deepEscape(ctx.source), ctx.line or -1))
@@ -3059,9 +3358,47 @@ local function refreshDeepPanel()
 			deepRow(DeepListScroll, n, "// no constants captured (getconstants not available?)")
 			n = n + 22
 		end
+	elseif deepPillMode == "CLOSURE" then
+		-- [PATCH KRITIK D2] ClosureSpy view: ringkas info closure caller:
+		-- jumlah upvalue/constant, proto count (getprotos bila tersedia),
+		-- dan daftar nama upvalue. Jujur bila executor tak menyediakan.
+		local closureRows = {}
+		if ctx.upvalues then
+			local names = {}
+			for i, u in ipairs(ctx.upvalues) do
+				names[#names + 1] = tostring(u.name or "?")
+				if #names >= 12 then
+					names[#names + 1] = "..."
+					break
+				end
+			end
+			closureRows[#closureRows + 1] = "upvalue names: " .. table.concat(names, ", ")
+		else
+			closureRows[#closureRows + 1] = "// upvalues unavailable"
+		end
+		if ctx.constants then
+			closureRows[#closureRows + 1] = "constants captured: " .. #ctx.constants
+		else
+			closureRows[#closureRows + 1] = "// constants unavailable (getconstants not available?)"
+		end
+		if type(getprotos) == "function" then
+			local okPr, protos = pcall(getprotos, callerOfCtx)
+			if okPr and type(protos) == "table" then
+				closureRows[#closureRows + 1] = "protos: " .. #protos
+			else
+				closureRows[#closureRows + 1] = "// getprotos present but failed on this function"
+			end
+		else
+			closureRows[#closureRows + 1] = "// getprotos unavailable on this executor"
+			end
+		closureRows[#closureRows + 1] = "source: " .. tostring(ctx.source or "?") .. ":" .. tostring(ctx.line or -1)
+		for _, line in closureRows do
+			deepRow(DeepListScroll, n, nil, '<font color="#00D1B2">' .. deepEscape(line) .. '</font>')
+			n = n + 19
+		end
 	end
 	DeepListScroll.CanvasSize = UDim2.new(0, 0, 0, n + 12)
-	DeepStatus.Text = string.format("ctx: %s  |  %d upv  %d cons", ctx.ok and "OK" or "FAIL", ctx.upvalues and #ctx.upvalues or 0, ctx.constants and #ctx.constants or 0)
+	DeepStatus.Text = string.format("call #%s | ctx: %s  |  %d upv  %d cons", tostring(tstate.visLookingAtCallIdx or "last"), tostring(ctx.status or (ctx.ok and "OK" or "FAIL")), ctx.upvalues and #ctx.upvalues or 0, ctx.constants and #ctx.constants or 0)
 end
 DeepBtn.MouseButton1Click:Connect(function()
 	if not lookingAt then
@@ -3092,6 +3429,10 @@ DeepPillCons.MouseButton1Click:Connect(function()
 end)
 DeepPillInfo.MouseButton1Click:Connect(function()
 	deepSetPill("INFO")
+	refreshDeepPanel()
+end)
+DeepPillClosure.MouseButton1Click:Connect(function()
+	deepSetPill("CLOSURE")
 	refreshDeepPanel()
 end)
 end
@@ -3126,12 +3467,36 @@ local function showCallsForRemote(remote, idx, button)
 		btn.Visible = true
 		btn.Position = UDim2.new(0, 10, 0, offset)
 		btn.Text = ("Call #%d [%s]"):format(i, callTypeLabel(data))
+		-- [PATCH VIS-D2] tombol Replay (via bridge MCP) di tiap baris call
+		local rp = Instance.new("TextButton")
+		rp.Name = "ReplayBtn"
+		rp.Position = UDim2.new(0, 470, 0, 0)
+		rp.Size = UDim2.new(0, 30, 0, 22)
+		rp.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+		rp.BorderColor3 = colorSettings.MainButtons.BorderColor
+		rp.ZIndex = 32
+		rp.Font = Enum.Font.SourceSans
+		rp.Text = "↻"
+		rp.TextColor3 = Color3.fromRGB(0, 209, 178)
+		rp.TextSize = 14
+		rp.Parent = btn
+		rp.MouseButton1Click:Connect(function()
+			local bridge = tstate.mcp
+			if type(bridge) == "table" and type(bridge.replay) == "function" then
+				local res = bridge.replay(idx, i, 1)
+				ButtonEffect(btn, res and res.ok and "Replayed!" or "Replay fail")
+			else
+				ButtonEffect(btn, "No MCP")
+			end
+		end)
 		btn.MouseButton1Click:Connect(function()
 			InfoHeaderText.Text = "Info: " .. remote.Name .. " #" .. i
 			lookingAt = remote
 			lookingAtArgs = data.args
 			lookingAtIsClientEvent = data.isClientEvent
 			lookingAtButton = button.Number
+			-- [PATCH KRITIK A4] call yang dipilih = konteks deep yang ditampilkan
+			tstate.visLookingAtCallIdx = i
 			callLocked = true
 			updateCodeDisplay(remote, data.args, data.isClientEvent, data.callType)
 			CallsScroll.Visible = false
@@ -3164,6 +3529,9 @@ RemoteScrollFrame.ChildAdded:Connect(function(child)
 		lookingAtArgs = last and last.args or remoteArgs[idx]
 		lookingAtIsClientEvent = last and last.isClientEvent or false
 		lookingAtButton = child.Number
+		-- [PATCH KRITIK A4] pilih call terakhir utk remote ini (default);
+		-- user bisa ganti lewat daftar CallsScroll -> per-call ctx
+		tstate.visLookingAtCallIdx = last and #list or nil
 		callLocked = false
 		updateCodeDisplay(remote, lookingAtArgs, lookingAtIsClientEvent, last and last.callType or nil)
 		local blocked = table.find(BlockList, remote)
@@ -3258,6 +3626,24 @@ function addToList(event, remote, argsPack, results, callType)
 		rButton.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
 		if name then
 			rButton.RemoteName.Text = name
+		end
+		-- [PATCH VIS-C] badge "D" pada baris remote: deep context tersedia
+		do
+			local db = rButton:FindFirstChild("DeepBadge")
+			if not db then
+				db = Instance.new("TextLabel")
+				db.Name = "DeepBadge"
+				db.BackgroundTransparency = 1
+				db.Position = UDim2.new(0, 178, 0, 4)
+				db.Size = UDim2.new(0, 24, 0, 18)
+				db.ZIndex = 4
+				db.Font = Enum.Font.SourceSansBold
+				db.Text = "D"
+				db.TextColor3 = Color3.fromRGB(0, 209, 178)
+				db.TextSize = 14
+				db.Parent = rButton
+			end
+			db.Visible = (deepCapture == true)
 		end
 		if not event then
 			rButton.RemoteIcon.Image = functionImage
@@ -3513,18 +3899,28 @@ local function installTurtleSpyMCP()
 	if options.actor == nil then
 		options.actor = ""
 	end
+	-- [PATCH KRITIK B1] gate efek: fire/replay menimbulkan efek nyata.
+	-- Default FALSE — harus diaktifkan eksplisit lewat bridge.options().
+	if options.allowFire == nil then
+		options.allowFire = false
+	end
+	if options.maxTimes == nil then
+		options.maxTimes = 100
+	end
 
 	local activity = type(tstate.mcpActivity) == "table" and tstate.mcpActivity or {}
 	tstate.mcpActivity = activity
 
 	local function record(action, detail)
 		activity[#activity + 1] = {
+			-- [PATCH KRITIK B2] waktu presisi sub-detik (os.clock) + detik UTC
 			t = os.time and os.time() or nil,
+			tc = (os.clock and os.clock()) or nil,
 			action = tostring(action or "activity"),
 			detail = tostring(detail or ""),
 			actor = tostring(options.actor or ""),
 		}
-		while #activity > 50 do
+		while #activity > 200 do
 			table.remove(activity, 1)
 		end
 	end
@@ -3847,8 +4243,11 @@ local function installTurtleSpyMCP()
 	tstate.mcp = bridge
 
 	bridge.name = "Turtle Spy MCP Bridge"
-	bridge.version = 1
-	bridge.kind = "turtle-spy"
+	bridge.version = 2
+	-- [PATCH KRITIK B4] jujur: ini API LOKAL Lua on-memory (bukan transport
+	-- MCP JSON-RPC sejati). Kind menandai bentuk nyatanya.
+	bridge.kind = "turtle-spy-local-api"
+	bridge.transport = "lua-table (getgenv/_G/shared) — no MCP wire protocol"
 	bridge.ready = true
 	bridge.helpers = {
 		"ping",
@@ -3902,10 +4301,18 @@ local function installTurtleSpyMCP()
 			if nextOptions.maxPreviewItems ~= nil then
 				options.maxPreviewItems = math.clamp(math.floor(tonumber(nextOptions.maxPreviewItems) or options.maxPreviewItems), 1, 250)
 			end
+			if nextOptions.allowFire ~= nil then
+				options.allowFire = nextOptions.allowFire == true
+			end
+			if nextOptions.maxTimes ~= nil then
+				options.maxTimes = math.clamp(math.floor(tonumber(nextOptions.maxTimes) or options.maxTimes), 1, 100)
+			end
 			record("options", "updated")
 		end
 		return {
 			allowUIAccess = options.allowUIAccess == true,
+			allowFire = options.allowFire == true,
+			maxTimes = options.maxTimes,
 			actor = options.actor,
 			maxPreviewDepth = options.maxPreviewDepth,
 			maxPreviewItems = options.maxPreviewItems,
@@ -4036,7 +4443,12 @@ local function installTurtleSpyMCP()
 			argsPack = remoteArgs[index]
 		end
 		argsPack = argsPack or table.pack()
-		times = math.clamp(math.floor(tonumber(times) or 1), 1, 1000)
+		-- [PATCH KRITIK B1] efek samping HARUS di-gate; batas ulang 100x
+		if options.allowFire ~= true then
+			record("fire denied", "allowFire=false")
+			return { ok = false, error = "fire denied: call bridge.options({allowFire=true}) to enable effectful calls" }
+		end
+		times = math.clamp(math.floor(tonumber(times) or 1), 1, math.floor(options.maxTimes or 100))
 		local lastResults = table.pack()
 		for _ = 1, times do
 			local ok, resultOrErr = invokeRemote(remote, argsPack)
@@ -4069,7 +4481,12 @@ local function installTurtleSpyMCP()
 		if not entry then
 			return { ok = false, error = "call index not found" }
 		end
-		times = math.clamp(math.floor(tonumber(times) or 1), 1, 1000)
+		-- [PATCH KRITIK B1] replay = efek nyata juga; gate + cap sama dengan fire
+		if options.allowFire ~= true then
+			record("replay denied", "allowFire=false")
+			return { ok = false, error = "replay denied: call bridge.options({allowFire=true}) to enable effectful calls" }
+		end
+		times = math.clamp(math.floor(tonumber(times) or 1), 1, math.floor(options.maxTimes or 100))
 		if entry.isClientEvent or entry.callType == "OnClientEvent" then
 			if type(firesignal) ~= "function" or not isRemoteEvent(remote) then
 				return { ok = false, error = "firesignal unavailable for incoming event replay" }
@@ -4284,6 +4701,8 @@ syncTurtleStateCollections()
 
 tstate.cleanup = function()
 	tstate.enabled = false;
+	-- [PATCH KRITIK B3] matikan poll loop badge sebelum GUI dihancurkan
+	tstate.visPollAlive = false
 	local mcpBridge = tstate.mcp
 	if type(mcpBridge) == "table" then
 		mcpBridge.ready = false
@@ -4395,6 +4814,284 @@ tstate.cleanup = function()
 		end)
 	end
 end;
+
+
+-- ============================================================
+-- [PATCH VIS-D] wiring tampilan fitur (function-scope: local limit 200):
+-- 1. MCPBadge (Header): status + klik = buka MCPPanel
+-- 2. refreshMCPPanel(): render tstate.mcpActivity ke MCPListScroll
+-- 3. MCPClose/Refresh handlers + poll badge tiap 2 dtk
+-- ============================================================
+tstate.visWire = function()
+local MCPBadge = tstate.visMCPBadge
+local MCPPanel = tstate.visMCPPanel
+local MCPPanelTitle = tstate.visMCPPanelTitle
+local MCPClose = tstate.visMCPClose
+local MCPListScroll = tstate.visMCPListScroll
+local MCPRefresh = tstate.visMCPRefresh
+local MCPStat = tstate.visMCPStat
+local function mcpBadgeUpdate()
+	if not (MCPBadge and tstate) then return end
+	local bridge = tstate.mcp
+	local act = tstate.mcpActivity
+	local n = (type(act) == "table") and #act or 0
+	if bridge and bridge.ready then
+		MCPBadge.Text = "MCP: ON"
+		MCPBadge.TextColor3 = Color3.fromRGB(76, 209, 55)
+	else
+		MCPBadge.Text = "MCP: OFF"
+		MCPBadge.TextColor3 = Color3.fromRGB(127, 143, 166)
+	end
+	MCPBadge.Text = MCPBadge.Text .. " " .. tostring(n)
+	MCPBadge.Visible = true
+end
+
+local function refreshMCPPanel()
+	if not MCPListScroll then return end
+	for _, c in MCPListScroll:GetChildren() do
+		if c:IsA("TextLabel") and c.Name == "MCPRow" then
+			c:Destroy()
+		end
+	end
+	local act = tstate.mcpActivity
+	if type(act) ~= "table" or #act == 0 then
+		local row = Instance.new("TextLabel")
+		row.Name = "MCPRow"
+		row.BackgroundTransparency = 1
+		row.Position = UDim2.new(0, 8, 0, 8)
+		row.Size = UDim2.new(0, 509, 0, 17)
+		row.ZIndex = 42
+		row.Font = Enum.Font.SourceSans
+		row.Text = "// belum ada aktivitas MCP — panggil helper (mis. TURTLESPY_MCP.ping())"
+		row.TextColor3 = Color3.fromRGB(127, 143, 166)
+		row.TextSize = 13
+		row.TextXAlignment = Enum.TextXAlignment.Left
+		row.Parent = MCPListScroll
+		MCPListScroll.CanvasSize = UDim2.new(0, 0, 0, 40)
+	else
+		local n = 8
+		local total = #act
+		local first = math.max(1, total - 50 + 1)
+		for i = first, total do
+			local it = act[i]
+			local row = Instance.new("TextLabel")
+			row.Name = "MCPRow"
+			row.BackgroundTransparency = 1
+			row.Position = UDim2.new(0, 8, 0, n)
+			row.Size = UDim2.new(0, 509, 0, 17)
+			row.ZIndex = 42
+			row.Font = Enum.Font.SourceSans
+			row.Text = string.format("[%d] %s %s%s",
+				it and it.t or 0,
+				tostring(it and it.action or "?"),
+				tostring(it and it.detail or ""),
+				(it and it.actor and it.actor ~= "" and (" @" .. tostring(it.actor)) or ""))
+			row.TextColor3 = Color3.fromRGB(250, 251, 255)
+			row.TextSize = 13
+			row.TextXAlignment = Enum.TextXAlignment.Left
+			row.Parent = MCPListScroll
+			n = n + 19
+		end
+		MCPListScroll.CanvasSize = UDim2.new(0, 0, 0, n + 8)
+	end
+	local stat = ""
+	do
+		local totalCalls = 0
+		for _, logs in remoteLogs do
+			totalCalls = totalCalls + #logs
+		end
+		stat = string.format("remotes: %d  |  calls: %d  |  incoming: %s  |  deepCapture: %s",
+			#remotes, totalCalls,
+			tostring(logClientEvents == true),
+			tostring(tstate.deepCapture == true))
+	end
+	if MCPStat then
+		MCPStat.Text = stat
+	end
+	if MCPPanel and MCPPanel.Visible then
+		MCPPanelTitle.Text = "MCP Bridge Activity (" .. tostring(#(tstate.mcpActivity or {})) .. ")"
+	end
+end
+
+MCPBadge.MouseButton1Click:Connect(function()
+	if not MCPPanel.Visible then
+		refreshMCPPanel()
+	end
+	MCPPanel.Visible = not MCPPanel.Visible
+end)
+
+MCPClose.MouseButton1Click:Connect(function()
+	MCPPanel.Visible = false
+end)
+
+MCPRefresh.MouseButton1Click:Connect(function()
+	refreshMCPPanel()
+end)
+
+-- hook record(): badge diperbarui oleh poll ringan di bawah (record adalah
+-- local di installTurtleSpyMCP sehingga tidak bisa di-hook langsung).
+-- [PATCH KRITIK B3] poll diberi stop-flag; tstate.cleanup() mematikan poll
+-- (sebelumnya loop yatim terus berjalan setelah GUI dihancurkan).
+tstate.visPollAlive = true
+task.spawn(function()
+	while tstate.visPollAlive do
+		pcall(mcpBadgeUpdate)
+		task.wait(2)
+	end
+end)
+mcpBadgeUpdate()
+end
+tstate.visWire()
+
+-- ============================================================
+-- [PATCH KRITIK C4] Bindable monitoring:
+-- - Tombol "Scan Bindables: ON/OFF" (default ON) di InfoButtonsScroll
+-- - Hook :Fire/:Invoke BindableEvent/Function via hookFunction;
+--   pencatatan masuk ke list sama seperti remote (callType Bindable:*)
+-- ============================================================
+tstate.visBuildBindables = function()
+local btn = Instance.new("TextButton")
+btn.Name = "BindableToggle"
+btn.Parent = InfoButtonsScroll
+btn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+btn.BorderColor3 = colorSettings.MainButtons.BorderColor
+btn.Position = UDim2.new(0, 10, 0, 262)
+btn.Size = UDim2.new(0, 248, 0, 22)
+btn.ZIndex = 15
+btn.Font = Enum.Font.SourceSans
+btn.Text = "Scan Bindables: " .. (tstate.bindableScan and "ON" or "OFF")
+btn.TextColor3 = tstate.bindableScan and Color3.fromRGB(76, 209, 55) or Color3.fromRGB(250, 251, 255)
+btn.TextSize = 14
+btn.MouseButton1Click:Connect(function()
+	tstate.bindableScan = not tstate.bindableScan
+	btn.Text = "Scan Bindables: " .. (tstate.bindableScan and "ON" or "OFF")
+	btn.TextColor3 = tstate.bindableScan and Color3.fromRGB(76, 209, 55) or Color3.fromRGB(250, 251, 255)
+	if BrowserHeader.Visible then
+		refreshBrowserList(BrowserSearch.Text)
+	end
+end)
+return btn
+end
+tstate.visBindableToggle = tstate.visBuildBindables()
+
+tstate.visHookBindables = function()
+if tstate.visBindableHooked then return end
+if type(hookFunction) ~= "function" then return end
+local _bb = tstate.visBindables
+if not _bb or type(_bb.baseFire) ~= "function" then return end
+local oldFireB, oldInvokeB
+local hookedFire = hookClone(function(self, ...)
+	if tstate.enabled and typeof(self) == "Instance"
+		and self:IsA("BindableEvent") and tstate.bindableScan and not safeCheckCaller() then
+		local args = table.pack(...)
+		local results = table.pack(oldFireB(self, ...))
+		if tstate.visBindableHandler then
+			tstate.visBindableHandler(self, "fire", args, results)
+		end
+		return table.unpack(results, 1, results.n)
+	end
+	return oldFireB(self, ...)
+end)
+local okF, prevF = pcall(hookFunction, _bb.baseFire, hookedFire)
+if okF and prevF then
+	oldFireB = prevF
+	tstate.oldBindableFire = tstate.oldBindableFire or prevF
+	tstate.visBindableHooked = true
+end
+if type(_bb.baseInvoke) == "function" then
+	local hookedInvoke = hookClone(function(self, ...)
+		if tstate.enabled and typeof(self) == "Instance"
+			and self:IsA("BindableFunction") and tstate.bindableScan and not safeCheckCaller() then
+			local args = table.pack(...)
+			local results = table.pack(oldInvokeB(self, ...))
+			if tstate.visBindableHandler then
+				tstate.visBindableHandler(self, "invoke", args, results)
+			end
+			return table.unpack(results, 1, results.n)
+		end
+		return oldInvokeB(self, ...)
+	end)
+	local okI, prevI = pcall(hookFunction, _bb.baseInvoke, hookedInvoke)
+	if okI and prevI then
+		oldInvokeB = prevI
+		tstate.oldBindableInvoke = tstate.oldBindableInvoke or prevI
+		tstate.visBindableHooked = true
+	end
+end
+end
+
+tstate.visBindableHandler = function(self, method, args, results)
+	if method == "fire" and self:IsA("BindableEvent") then
+		if not table.find(IgnoreList, self) then
+			addToList(true, self, args, results, "Bindable:Fire")
+		end
+	elseif method == "invoke" and self:IsA("BindableFunction") then
+		if not table.find(IgnoreList, self) then
+			addToList(false, self, args, results, "Bindable:Invoke")
+		end
+	end
+end
+
+tstate.visHookBindables()
+
+-- [PATCH KRITIK D3c] wiring tombol "Script info": render panel info script
+-- pemanggil remote terpilih (remoteScripts[]); jujur bila tidak ada referensi.
+tstate.visWireScriptInfo = function()
+local panel = tstate.visScriptPanel
+local list = tstate.visScriptList
+if not (panel and list) then return end
+local btn = InfoButtonsScroll:FindFirstChild("ScriptInfoBtn")
+if not btn then return end
+btn.MouseButton1Click:Connect(function()
+	if not lookingAt then
+		ButtonEffect(btn, "No remote")
+		return
+	end
+	local idx = table.find(remotes, lookingAt)
+	local scr = idx and remoteScripts[idx] or nil
+	for _, c in list:GetChildren() do
+		if c:IsA("TextLabel") and c.Name == "SIRow" then
+			c:Destroy()
+		end
+	end
+	local n = 8
+	local function row(text, color)
+		local r = Instance.new("TextLabel")
+		r.Name = "SIRow"
+		r.BackgroundTransparency = 1
+		r.Position = UDim2.new(0, 8, 0, n)
+		r.Size = UDim2.new(0, 509, 0, 17)
+		r.ZIndex = 44
+		r.Font = Enum.Font.SourceSans
+		r.Text = text
+		r.TextColor3 = color or Color3.fromRGB(250, 251, 255)
+		r.TextSize = 13
+		r.TextXAlignment = Enum.TextXAlignment.Left
+		r.Parent = list
+		n = n + 19
+	end
+	if typeof(scr) == "Instance" then
+		row("name: " .. tostring(scr.Name))
+		row("class: " .. tostring(scr.ClassName))
+		local pOk, p = pcall(GetFullPathOfAnInstance, scr)
+		row("path: " .. tostring(pOk and p or "?"))
+		row("enabled: " .. tostring(scr.Enabled))
+		if type(decompile) == "function" then
+			row("decompile: available (use 'Copy decompiled script')")
+		else
+			row("decompile: NOT available on this executor")
+		end
+	else
+		row("// no script reference captured for this remote", Color3.fromRGB(127, 143, 166))
+		row("// (getcallingscript unavailable / non-Synapse executor)", Color3.fromRGB(127, 143, 166))
+	end
+	list.CanvasSize = UDim2.new(0, 0, 0, n + 8)
+	panel.Visible = true
+	InfoFrame.Visible = false
+end)
+end
+tstate.visWireScriptInfo()
+
 
 -- Install MCP + bypass Adonis — dibungkus pcall agar script tetap
 -- jalan kalau ada error di environment tertentu
