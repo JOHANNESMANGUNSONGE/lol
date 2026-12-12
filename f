@@ -1826,6 +1826,7 @@ return {
 	DeepListScroll = DeepListScroll,
 	DeepStatus = DeepStatus,
 	DeepBtn = DeepBtn,
+	DeepClose = DeepClose,
 	DeepPillStack = DeepPillStack,
 	DeepPillUps = DeepPillUps,
 	DeepPillCons = DeepPillCons,
@@ -2954,6 +2955,7 @@ local DeepSubtitle = Deep.DeepSubtitle
 local DeepListScroll = Deep.DeepListScroll
 local DeepStatus = Deep.DeepStatus
 local DeepBtn = Deep.DeepBtn
+local DeepClose = Deep.DeepClose
 local DeepPillStack = Deep.DeepPillStack
 local DeepPillUps = Deep.DeepPillUps
 local DeepPillCons = Deep.DeepPillCons
