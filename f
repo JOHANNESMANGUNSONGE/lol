@@ -123,7 +123,7 @@ if PROTOSMASHER_LOADED then
 	end);
 end;
 local function ClonedService(name)
-	local Service = function(_, serviceName) return __lt.gs(serviceName); end;
+	-- [FIX TS-MIN-SVC] dead `local Service` removed
 	local Reference = cloneref or function(reference)
 		return reference;
 	end;
@@ -135,14 +135,14 @@ local HttpService = ClonedService("HttpService");
 -- corrupt, dan cek `.Main` tidak masuk akal (settings cuma punya Keybind).
 pcall(function()
 	if type(isfile) == "function" and type(readfile) == "function" and type(writefile) == "function" then
-		if not isfile("TurtleSpySettings.json") then
-			writefile("TurtleSpySettings.json", __lt.cm("HttpService", "JSONEncode", settings));
+		if not isfile("ArchelonSpySettings.json") then
+			writefile("ArchelonSpySettings.json", __lt.cm("HttpService", "JSONEncode", settings));
 		else
-			local decoded = __lt.cm("HttpService", "JSONDecode", readfile("TurtleSpySettings.json"));
+			local decoded = __lt.cm("HttpService", "JSONDecode", readfile("ArchelonSpySettings.json"));
 			if type(decoded) == "table" and type(decoded.Keybind) == "string" then
 				settings = decoded;
 			else
-				writefile("TurtleSpySettings.json", __lt.cm("HttpService", "JSONEncode", settings));
+				writefile("ArchelonSpySettings.json", __lt.cm("HttpService", "JSONEncode", settings));
 			end;
 		end;
 	end;
@@ -155,9 +155,24 @@ end;
 
 local client = (ClonedService("Players")).LocalPlayer;
 local G = getgenv and getgenv() or _G;
-G.__tspy = G.__tspy or {};
-local tstate = G.__tspy;
+G.__aspy = G.__aspy or {};
+local tstate = G.__aspy;
 tstate.RunService = ClonedService("RunService");
+-- [FIX U2-CAPS #6] Kapabilitas executor DIPISAH (jangan asumsikan satu API
+-- ada -> lainnya ada). Didefinisikan SETELAH tstate dan disimpan sebagai field
+-- tstate (zero local main-chunk).
+tstate.capabilities = tstate.capabilities or {}
+tstate.refreshCapabilities = function()
+	local dbg = debug
+	tstate.capabilities.decompile = type(decompile) == "function"
+	tstate.capabilities.callingScript = type(getcallingscript) == "function"
+	tstate.capabilities.debugInfo = type((dbg and (dbg.info or dbg.getinfo)) or getinfo) == "function"
+	tstate.capabilities.upvalue = type((dbg and dbg.getupvalue) or getupvalue) == "function" or type(getupvalues) == "function"
+	tstate.capabilities.constant = type(getconstants) == "function"
+	tstate.capabilities.proto = type(getprotos) == "function"
+	return tstate.capabilities
+end
+tstate.refreshCapabilities()
 if tstate.cleanup then
 	pcall(tstate.cleanup);
 end;
@@ -206,7 +221,7 @@ local function captureDeepContext()
 	end
 	-- normalisasi hasil: tuple Luau -> {func, source, line, name}
 	local function callInfo(level)
-		local ok, a, b, c, d = pcall(getInfo, level, "fnSl")
+		local ok, a, b, c, d = pcall(getInfo, level, "fnsl") -- [FIX TS-DEEP-1] was uppercase S (Luau lowercase only)
 		if not ok then
 			return nil
 		end
@@ -217,7 +232,7 @@ local function captureDeepContext()
 		return { func = a, name = b, source = c, short_src = c, currentline = d }
 	end
 	-- cari fungsi pemanggil: level 2..10, pilih frame TERDALAM yang valid;
-	-- frame WAJIB punya env terbaca & bukan script TurtleSpy sendiri.
+	-- frame WAJIB punya env terbaca & bukan script ArchelonSpy sendiri.
 	local selfScript = rawget(getfenv and getfenv(2) or {}, "script")
 	local caller, cinfo
 	for level = 2, 10 do
@@ -251,12 +266,17 @@ local function captureDeepContext()
 	ctx.name = (cinfo.name and cinfo.name ~= "") and cinfo.name or cinfo.what or "anonymous"
 	-- upvalues: executor bulk API (getupvalues) atau debug.getupvalue loop.
 	-- getupvalues(f) return map { [name]=value }; getupvalue(f,i) return n, v.
+	-- [FIX U3-DEEPSTATE A] state per-bagian: "ok"|"empty"|"unavailable"|"failed"
+	-- — tabel kosong TIDAK lagi dibaca sbg bukti keberhasilan.
 	local ups = {}
+	local upvState = "unavailable"
 	local bulk = getupvalues
+	local getUpvOne = (dbg and dbg.getupvalue) or getupvalue
 	if type(bulk) == "function" then
 		local ok, map = pcall(bulk, caller)
 		if ok and type(map) == "table" then
-			for k, v in map do
+			upvState = "ok"
+			for k, v in pairs(map) do -- [FIX TS-DEEP-2] was: for k, v in map do
 				if k ~= "env" and k ~= "_ENV" then
 					ups[#ups + 1] = { name = tostring(k), value = v }
 				end
@@ -264,9 +284,11 @@ local function captureDeepContext()
 					break
 				end
 			end
+		else
+			upvState = "failed"
 		end
-	end
-	if #ups == 0 then
+	elseif type(getUpvOne) == "function" then
+		upvState = "ok"
 		for i = 1, 60 do
 			local n, v = getUpvSafe(caller, i)
 			if not n then
@@ -277,8 +299,15 @@ local function captureDeepContext()
 			end
 		end
 	end
+	if upvState == "ok" and #ups == 0 then
+		upvState = "empty"
+	end
 	ctx.upvalues = ups
+	ctx.upvState = upvState
 	-- constants: executor API getconstants(f) return array literal
+	-- [FIX U3-DEEPSTATE A] state nyata: tabel di-set HANYA saat panggilan
+	-- berhasil; keberadaan tabel = bukti sukses, bukan asumsi.
+	local consState = "unavailable"
 	if type(getconstants) == "function" then
 		local ok, cons = pcall(getconstants, caller)
 		if ok and type(cons) == "table" then
@@ -292,26 +321,43 @@ local function captureDeepContext()
 					cl[#cl + 1] = tostring(c)
 				end
 			end
-		ctx.constants = cl
+			ctx.constants = cl
+			consState = (#cl == 0) and "empty" or "ok"
+		else
+			consState = "failed"
 		end
 	end
+	ctx.consState = consState
 	-- stack: debug.traceback mulai level 2 (skip frame internal)
+	-- [FIX U3-DEEPSTATE A] state nyata utk stack juga.
+	local stackState = "unavailable"
 	local tb = (dbg and dbg.traceback) or traceback
 	if type(tb) == "function" then
 		local ok, text = pcall(tb, "", 2)
 		if ok and type(text) == "string" then
 			ctx.stack = text:sub(1, 4000)
+			stackState = (#text > 0) and "ok" or "empty"
+		else
+			stackState = "failed"
 		end
 	end
+	ctx.stackState = stackState
 	-- [KRITIK A3] status jujur berdasarkan kelengkapan hasil, bukan sekadar
 	-- caller ditemukan: PARTIAL bila ada bagian yang gagal/terbatas.
-	local haveUps = (ctx.upvalues and #ctx.upvalues > 0) or false
-	local haveCons = (ctx.constants and #ctx.constants > 0) or false
-	local haveStack = type(ctx.stack) == "string"
-	if ctx.ok and haveUps and haveCons and haveStack then
-		ctx.status = "OK"
-	elseif ctx.ok then
-		ctx.status = "PARTIAL (upv=" .. tostring(haveUps) .. " cons=" .. tostring(haveCons) .. " stack=" .. tostring(haveStack) .. ")"
+	-- [FIX U3-DEEPSTATE A] status FINAL hanya dari state per-bagian nyata:
+	-- OK / OK (empty) / PARTIAL / FAIL — tidak ada lagi kesimpulan dari
+	-- sekadar "tabel terinisialisasi".
+	local sUp, sCons, sStack = ctx.upvState, ctx.consState, ctx.stackState
+	if ctx.ok then
+		if sUp == "ok" and sCons == "ok" and sStack == "ok" then
+			ctx.status = "OK"
+		elseif (sUp == "ok" or sUp == "empty") and (sCons == "ok" or sCons == "empty") and (sStack == "ok" or sStack == "empty") then
+			-- semua sub-capture BERHASIL dijalankan; hasil memang bisa kosong
+			ctx.status = "OK (empty: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
+		else
+			-- ada sub-capture yang tidak berjalan (unavailable/failed)
+			ctx.status = "PARTIAL (upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
+		end
 	end
 	return ctx
 end
@@ -403,7 +449,7 @@ local function buildHookMetaMethodFallback()
 end
 
 local function MeasureText(text, size, font, bounds)
-	local ts = ClonedService("TextService");
+	-- [FIX TS-MIN-TS] unused `ts` removed
 	local ok, v = pcall(function()
 		return __lt.cm("TextService", "GetTextSize", text, size, font, bounds or Vector2.new(math.huge, math.huge));
 	end);
@@ -490,7 +536,7 @@ local function GetFullPathOfAnInstance(instance)
 	local siblings = parent:GetChildren();
 	local sameCount = 0;
 	local sameIndex = 0;
-	for i, child in siblings do
+	for i, child in ipairs(siblings) do -- [FIX TS-PATH] was: for i, child in siblings do
 		if child.Name == instance.Name and child.ClassName == instance.ClassName then
 			sameCount = sameCount + 1;
 			sameIndex = i;
@@ -504,9 +550,9 @@ local function GetFullPathOfAnInstance(instance)
 	end;
 	return formatChild(parentPath, instance);
 end;
-local __NATurtleParent = gethui() or ClonedService("CoreGui");
-if __NATurtleParent and __NATurtleParent:FindFirstChild("TurtleSpyGUI") then
-	__NATurtleParent.TurtleSpyGUI:Destroy();
+local __NAArchelonParent = gethui() or ClonedService("CoreGui");
+if __NAArchelonParent and __NAArchelonParent:FindFirstChild("ArchelonSpyGUI") then
+	__NAArchelonParent.ArchelonSpyGUI:Destroy();
 end;
 local buttonOffset = -25;
 local scrollSizeOffset = 287;
@@ -539,7 +585,7 @@ tstate.connections = connections
 local unstacked = {}
 tstate.unstacked = unstacked
 
-local function syncTurtleStateCollections()
+local function syncArchelonStateCollections()
 	tstate.remotes = remotes
 	tstate.remoteArgs = remoteArgs
 	tstate.remoteButtons = remoteButtons
@@ -629,7 +675,7 @@ local function probeDirectNamecall()
 		return false
 	end
 	local probe = Instance.new("RemoteEvent")
-	probe.Name = "__TurtleSpyDirectHookProbe"
+	probe.Name = "__ArchelonSpyDirectHookProbe"
 	probe.Parent = ClonedService("ReplicatedStorage")
 	local hit = false
 	local old
@@ -673,13 +719,21 @@ local function installNamecall(allowMetaFallback)
 				if table.find(BlockList, self) then
 					return nil
 				end
-				if tstate.namecallLoggingRequired then
+				-- [FIX TS-HOOK] namecallLoggingRequired OR (deep+handler) -> capture.
+				-- Tanpa ini, flag tak pernah di-set -> DeepTrace selalu kosong.
+				local shouldLog = tstate.namecallLoggingRequired
+						or (deepCapture and tstate.handler ~= nil)
+				if shouldLog then
 					local args = table.pack(...)
-					local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
-					local results = table.pack(old(self, ...))
-					if deep and deep.ok then
-						args.deep = deep
+					local deep
+					if deepCapture then
+						local okD, d = pcall(captureDeepContext)
+						if okD and type(d) == "table" then
+							deep = d
+							args.deep = d
+						end
 					end
+					local results = table.pack(old(self, ...))
 					if tstate.handler then
 						task.spawn(function()
 							pcall(tstate.handler, self, method, args, results)
@@ -726,7 +780,9 @@ local function uninstallNamecall(force)
 	if not tstate.namecallHooked then
 		return true
 	end
-	if not force and (tstate.namecallLoggingRequired or #BlockList > 0) then
+	-- [FIX TS-HOOK-3] jangan uninstall bila deep+handler masih aktif
+	if not force and (tstate.namecallLoggingRequired or #BlockList > 0
+		or (deepCapture and tstate.handler ~= nil)) then
 		return true
 	end
 	local old = tstate.oldNamecall
@@ -750,7 +806,9 @@ end
 
 local function refreshBlockNamecall()
 	local blocking = #BlockList > 0
-	if tstate.namecallLoggingRequired or blocking then
+	-- [FIX TS-HOOK-2] install hook bila deep+handler aktif walau tanpa blocklist
+	if tstate.namecallLoggingRequired or blocking
+		or (deepCapture and tstate.handler ~= nil) then
 		return installNamecall(blocking)
 	end
 	return uninstallNamecall(false)
@@ -775,7 +833,7 @@ local function detectAdonis()
 	if not (gc and hookf and env and dbgInfo) then
 		return false
 	end
-	for _, value in gc(true) do
+	for _, value in ipairs(gc(true)) do -- [FIX TS-ADO-1] was: for _, value in gc(true) do
 		if typeOf(value) == "table" then
 			local hasDetected = typeOf(rawget(value, "Detected")) == "function"
 			local hasKill = typeOf(rawget(value, "Kill")) == "function"
@@ -795,15 +853,14 @@ local function bypassAdonis()
 		return false
 	end
 	local DetectedMeth, KillMeth
-	for _, value in gc(true) do
+	for _, value in ipairs(gc(true)) do -- [FIX TS-ADO-2] was: for _, value in gc(true) do
 		if typeOf(value) == "table" then
 			local detected = rawget(value, "Detected")
 			local kill = rawget(value, "Kill")
 			if typeOf(detected) == "function" and not DetectedMeth then
 				DetectedMeth = detected
-				local old
-				old = hookf(DetectedMeth, function(methodName, methodFunc)
-					if methodName ~= "_" then end
+				-- [FIX TS-ADO-3] dead no-op branch removed
+				hookf(DetectedMeth, function(methodName, methodFunc)
 					return true
 				end)
 			end
@@ -838,7 +895,7 @@ local function runAdonisBypass()
 		tstate.adonisBypassed = true
 	end
 end
-local TurtleSpyGUI = Instance.new("ScreenGui");
+local ArchelonSpyGUI = Instance.new("ScreenGui");
 local mainFrame = Instance.new("Frame");
 local Header = Instance.new("Frame");
 local HeaderShading = Instance.new("Frame");
@@ -911,23 +968,23 @@ local CallsScroll = Instance.new("ScrollingFrame");
 local CallButton = Instance.new("TextButton");
 local ClientEventToggle = Instance.new("TextButton");
 local PathModeBtn = Instance.new("TextButton");
-TurtleSpyGUI.Name = "TurtleSpyGUI";
-TurtleSpyGUI.Parent = __NATurtleParent or ClonedService("CoreGui");
-TurtleSpyGUI.ResetOnSpawn = false;
-TurtleSpyGUI.IgnoreGuiInset = true;
-TurtleSpyGUI.DisplayOrder = 999999;
-TurtleSpyGUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling;
+ArchelonSpyGUI.Name = "ArchelonSpyGUI";
+ArchelonSpyGUI.Parent = __NAArchelonParent or ClonedService("CoreGui");
+ArchelonSpyGUI.ResetOnSpawn = false;
+ArchelonSpyGUI.IgnoreGuiInset = true;
+ArchelonSpyGUI.DisplayOrder = 999999;
+ArchelonSpyGUI.ZIndexBehavior = Enum.ZIndexBehavior.Sibling;
 mainFrame.Name = "mainFrame";
-mainFrame.Parent = TurtleSpyGUI;
+mainFrame.Parent = ArchelonSpyGUI;
 mainFrame.BackgroundColor3 = Color3.fromRGB(53, 59, 72);
 mainFrame.BorderColor3 = Color3.fromRGB(53, 59, 72);
-mainFrame.Position = UDim2.new(0.1, 0, 0.24, 0);
-mainFrame.Size = UDim2.new(0, 207, 0, 35);
+mainFrame.Position = UDim2.new(0.5, -380, 0.5, -207);
+mainFrame.Size = UDim2.new(0, 760, 0, 415);
 mainFrame.ZIndex = 8;
 mainFrame.Active = true;
 mainFrame.Draggable = true;
 BrowserHeader.Name = "BrowserHeader";
-BrowserHeader.Parent = TurtleSpyGUI;
+BrowserHeader.Parent = ArchelonSpyGUI;
 BrowserHeader.BackgroundColor3 = colorSettings.Main.HeaderShadingColor;
 BrowserHeader.BorderColor3 = colorSettings.Main.HeaderShadingColor;
 BrowserHeader.Position = UDim2.new(0.7, 0, 0.34, 0);
@@ -1000,7 +1057,7 @@ RemoteButton2.Selected = true;
 RemoteButton2.Font = Enum.Font.SourceSans;
 RemoteButton2.Text = "";
 RemoteButton2.TextSize = 18;
-RemoteButton2.TextStrokeTransparency = 123;
+RemoteButton2.TextStrokeTransparency = 0.5; -- [FIX TS-MIN-STROKE] was 123 (clamped to 1, stroke hilang)
 RemoteButton2.TextWrapped = true;
 RemoteButton2.TextXAlignment = Enum.TextXAlignment.Left;
 RemoteButton2.Visible = false;
@@ -1024,7 +1081,7 @@ RemoteIcon2.Size = UDim2.new(0, 24, 0, 24);
 RemoteIcon2.ZIndex = 21;
 RemoteIcon2.Image = functionImage;
 BrowseExecFrame.Name = "BrowseExecFrame";
-BrowseExecFrame.Parent = TurtleSpyGUI;
+BrowseExecFrame.Parent = ArchelonSpyGUI;
 BrowseExecFrame.BackgroundColor3 = colorSettings.Main.MainBackgroundColor;
 BrowseExecFrame.BorderColor3 = colorSettings.Main.MainBackgroundColor;
 BrowseExecFrame.Position = UDim2.new(0.7, 0, 0.34, 0);
@@ -1165,6 +1222,13 @@ local function fireRemoteNow(r, argsPack)
 		r:FireServer(table.unpack(a, 1, n))
 	elseif r:IsA("RemoteFunction") then
 		r:InvokeServer(table.unpack(a, 1, n))
+	elseif isA(r, "BindableEvent") then
+		-- [PATCH INTG B] BindableEvent:Fire — komunikasi antar-script LOKAL.
+		-- Run/Loop di Remote Browser Runner kini berfungsi utk Bindable.
+		r:Fire(table.unpack(a, 1, n))
+	elseif isA(r, "BindableFunction") then
+		-- [PATCH INTG B] BindableFunction:Invoke — sinkron, hasil dibuang di sini
+		r:Invoke(table.unpack(a, 1, n))
 	end
 end
 local function openBrowseRunner(r)
@@ -1176,14 +1240,14 @@ local function openBrowseRunner(r)
 	BrowseExecTitle.Text = "Execute: " .. (r.Name or "Remote");
 end;
 local function refreshBrowserList(filter)
-	for _, child in RemoteBrowserFrame:GetChildren() do
+	for _, child in ipairs(RemoteBrowserFrame:GetChildren()) do -- [FIX TS-BRW-1] was: for _, child in ...:GetChildren() do
 		if child:IsA("TextButton") and child ~= RemoteButton2 then
 			child:Destroy()
 		end
 	end
 	browsedButtonOffset = 10
 	filter = filter and filter:lower() or ""
-	for _, r in browseRemotes do
+	for _, r in ipairs(browseRemotes) do -- [FIX TS-BRW-2] was: for _, r in browseRemotes do
 		local name = r.Name or ""
 		if filter == "" or name:lower():find(filter, 1, true) then
 			local btn = RemoteButton2:Clone()
@@ -1285,7 +1349,7 @@ HeaderTextLabel.Position = UDim2.new(-0.005, 0, -0.203, 0);
 HeaderTextLabel.Size = UDim2.new(0, 215, 0, 29);
 HeaderTextLabel.ZIndex = 10;
 HeaderTextLabel.Font = Enum.Font.SourceSans;
-HeaderTextLabel.Text = "Turtle Spy";
+HeaderTextLabel.Text = "Archelon Spy";
 HeaderTextLabel.TextColor3 = colorSettings.Main.HeaderTextColor;
 HeaderTextLabel.TextSize = 17;
 ImageButton.Parent = Header;
@@ -1295,8 +1359,7 @@ ImageButton.Position = UDim2.new(0, 8, 0, 8);
 ImageButton.Size = UDim2.new(0, 18, 0, 18);
 ImageButton.ZIndex = 9;
 ImageButton.Image = "rbxassetid://169476802";
-ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53);
-ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53);
+ImageButton.ImageColor3 = Color3.fromRGB(53, 53, 53); -- [FIX TS-MIN-IMG] dedup
 -- [PATCH VIS-A1] badge status MCP di Header — hasil diagnosis: bridge MCP
 -- jalan (18 helper) tapi TIDAK ditampilkan di GUI mana pun. Badge ini
 -- menampilkan status ON/OFF + jumlah aktivitas, klik = buka panel Activity.
@@ -1341,7 +1404,7 @@ RemoteButton.Font = Enum.Font.SourceSans;
 RemoteButton.Text = "";
 RemoteButton.TextColor3 = Color3.fromRGB(220, 221, 225);
 RemoteButton.TextSize = 18;
-RemoteButton.TextStrokeTransparency = 123;
+RemoteButton.TextStrokeTransparency = 0.5; -- [FIX TS-MIN-STROKE2] was 123
 RemoteButton.TextWrapped = true;
 RemoteButton.TextXAlignment = Enum.TextXAlignment.Left;
 RemoteButton.Visible = false;
@@ -1390,7 +1453,7 @@ InfoFrame.BackgroundColor3 = colorSettings.Main.MainBackgroundColor;
 InfoFrame.BorderColor3 = colorSettings.Main.MainBackgroundColor;
 InfoFrame.Position = UDim2.new(0, 207, 0, 0);
 InfoFrame.Size = UDim2.new(0, 553, 0, 322);
-InfoFrame.Visible = false;
+InfoFrame.Visible = true;
 InfoFrame.ZIndex = 6;
 InfoFrameHeader.Name = "InfoFrameHeader";
 InfoFrameHeader.Parent = InfoFrame;
@@ -1426,7 +1489,7 @@ Code.Position = UDim2.new(0, 8, 0, 6);
 Code.Size = UDim2.new(0, 509, 0, 138);
 Code.ZIndex = 18;
 Code.Font = Enum.Font.Code;
-Code.Text = "Thanks for using Turtle Spy! :D";
+Code.Text = "Thanks for using Archelon Spy! :D";
 Code.TextColor3 = colorSettings.Code.TextColor;
 Code.TextSize = 14;
 Code.TextWrapped = false;
@@ -1451,7 +1514,7 @@ InfoButtonsScroll.Position = UDim2.new(0, 14, 0, 205);
 InfoButtonsScroll.Size = UDim2.new(0, 525, 0, 117); -- [PATCH VIS-B1] was 105 — tombol fitur butuh terlihat
 InfoButtonsScroll.ZIndex = 11;
 -- [PATCH 3] Canvas diperbesar untuk WhileLoop + Conditions/Hex/Deep
-InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 284); -- [PATCH VIS-B11] grid kompak + Bindable/ScriptInfo rows
+InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 312); -- [PATCH VIS-B11] grid kompak + Bindable/ScriptInfo rows -- [FIX DS-CANVAS] +row ScriptScanner/ClosureSpy
 
 -- [PATCH VIS-B12] label indikator: beri tahu user tombol lain ada di bawah
 -- (function-scope; tidak menambah local main-chunk)
@@ -1941,7 +2004,7 @@ end
 
 
 -- [DEPTH GUI] Deep Trace panel — desain baru (dark + cyan, Font Code,
--- UICorner, RichText rows, pill selector). Sengaja beda dari gaya TurtleSpy lama.
+-- UICorner, RichText rows, pill selector). Sengaja beda dari gaya ArchelonSpy lama.
 -- FIX: instansi UI dibuat dalam function-scope agar tidak menambah local
 -- variables main chunk (limit 200 Luau — penyebab chunk gagal load).
 local function buildDeepUI()
@@ -2111,7 +2174,7 @@ FrameDivider.BorderColor3 = Color3.fromRGB(53, 59, 72);
 FrameDivider.Position = UDim2.new(0, 3, 0, 0);
 FrameDivider.Size = UDim2.new(0, 4, 0, 322);
 FrameDivider.ZIndex = 7;
-local InfoFrameOpen = false;
+local InfoFrameOpen = true;
 CloseInfoFrame.Name = "CloseInfoFrame";
 CloseInfoFrame.Parent = InfoFrame;
 CloseInfoFrame.BackgroundColor3 = colorSettings.Main.HeaderColor;
@@ -2170,7 +2233,7 @@ CallButton.Text = "Call #1";
 CallButton.TextColor3 = Color3.fromRGB(250, 251, 255);
 CallButton.TextSize = 14;
 CallButton.Visible = false;
-__NAProtectUI(TurtleSpyGUI);
+__NAProtectUI(ArchelonSpyGUI);
 local defaultButtonState = {}
 local function ButtonEffect(textlabel, text)
 	if not textlabel then
@@ -2278,7 +2341,7 @@ end
 local function isArray(tbl)
 	local max = 0;
 	local c = 0;
-	for k in tbl do
+	for k in pairs(tbl) do -- [FIX TS-SER-1] was: for k in tbl do
 		if type(k) ~= "number" then
 			return false;
 		end;
@@ -2338,13 +2401,13 @@ function convertTableToString(tbl, depth)
 		end;
 	else
 		local keys = {};
-		for k in tbl do
+		for k in pairs(tbl) do -- [FIX TS-SER-2] was: for k in tbl do
 			keys[(#keys) + 1] = k;
 		end;
 		table.sort(keys, function(a, b)
 			return tostring(a) < tostring(b);
 		end);
-		for _, k in keys do
+		for _, k in ipairs(keys) do -- [FIX TS-SER-3] was: for _, k in keys do
 			local keyStr;
 			if type(k) == "string" and k:match("^[%a_][%w_]*$") then
 				keyStr = k .. " = ";
@@ -2470,10 +2533,32 @@ local function updateCodeDisplay(remote, args, isClientEvent, callType)
 			else
 				text = buildArgsTable(args) .. "firesignal(" .. evtPath .. ", unpack(args, 1, args.n or #args))"
 			end
+		elseif callType == "Bindable:Fire" then
+			-- [PATCH INTG A] BindableEvent:Fire — BUKAN :FireServer (itu milik Remote)
+			local call = ":Fire"
+			if n == 0 then
+				text = path .. call .. "()"
+			else
+				text = buildArgsTable(args) .. path .. call .. "(unpack(args, 1, args.n or #args))"
+			end
+		elseif callType == "Bindable:Invoke" then
+			-- [PATCH INTG A] BindableFunction:Invoke — pemanggilan lokal, return nilai
+			local call = ":Invoke"
+			if n == 0 then
+				text = "local ret = " .. path .. call .. "()\n-- ret: hasil Invoke (sinkron)"
+			else
+				text = buildArgsTable(args) .. "local ret = " .. path .. call .. "(unpack(args, 1, args.n or #args))\n-- ret: hasil Invoke (sinkron)"
+			end
 		else
 			local call = (callType == "InvokeServer" and ":InvokeServer") or ":FireServer"
 			if callType == nil and isA(remote, "RemoteFunction") then
 				call = ":InvokeServer"
+			end
+			if callType == nil and isA(remote, "BindableEvent") then
+				call = ":Fire"
+			end
+			if callType == nil and isA(remote, "BindableFunction") then
+				call = ":Invoke"
 			end
 			if n == 0 then
 				text = path .. call .. "()"
@@ -2489,7 +2574,7 @@ local function updateCodeDisplay(remote, args, isClientEvent, callType)
 	local finalText
 	if not ok then
 		local pathOk, path = pcall(GetFullPathOfAnInstance, remote)
-		finalText = "-- Turtle Spy render error: " .. tostring(codeText) .. "\n" .. tostring(pathOk and path or remote)
+		finalText = "-- Archelon Spy render error: " .. tostring(codeText) .. "\n" .. tostring(pathOk and path or remote)
 	else
 		finalText = codeText
 	end
@@ -2497,7 +2582,7 @@ local function updateCodeDisplay(remote, args, isClientEvent, callType)
 		Code.Text = finalText
 	end)
 	if not okSet then
-		Code.Text = "-- Turtle Spy text render error. The args contained invalid text bytes.\n" .. tostring(remote)
+		Code.Text = "-- Archelon Spy text render error. The args contained invalid text bytes.\n" .. tostring(remote)
 	end
 	Code.TextWrapped = false
 	fitCode()
@@ -2511,7 +2596,7 @@ local function isRemoteInstance(obj)
 	return typeof(obj) == "Instance" and (isRemoteEvent(obj) or isA(obj, "RemoteFunction"))
 end
 -- [PATCH KRITIK C1] BindableEvent/BindableFunction = komunikasi ANTAR-SCRIPT
--- lokal (bukan client-server). TurtleSpy sebelumnya RemoteSpy murni; kini
+-- lokal (bukan client-server). ArchelonSpy sebelumnya RemoteSpy murni; kini
 -- Bindable dideteksi & bisa dipantau (toggle ON/OFF, default ON).
 -- Function-scope via tstate (limit 200 local main-chunk sudah penuh).
 tstate.visBindables = tstate.visBindables or {}
@@ -3058,7 +3143,7 @@ Clear.MouseButton1Click:Connect(function()
 	refreshBlockNamecall();
 	unstacked = {};
 	connections = {};
-	syncTurtleStateCollections();
+	syncArchelonStateCollections();
 	RemoteScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 287);
 	ButtonEffect(Clear, "Cleared!");
 end);
@@ -3510,7 +3595,7 @@ RemoteScrollFrame.ChildAdded:Connect(function(child)
 	if not child:IsA("TextButton") then
 		return
 	end
-	local idx = child:GetAttribute("TurtleSpyRemoteIndex")
+	local idx = child:GetAttribute("ArchelonSpyRemoteIndex")
 	if not idx then return end
 	local remote = remotes[idx]
 	if not remote then return end
@@ -3520,7 +3605,7 @@ RemoteScrollFrame.ChildAdded:Connect(function(child)
 	end
 	local connection = child.MouseButton1Click:Connect(function()
 		InfoHeaderText.Text = "Info: " .. remote.Name
-		mainFrame.Size = UDim2.new(0, 760, 0, 35)
+		mainFrame.Size = UDim2.new(0, 760, 0, 415)
 		OpenInfoFrame.Text = "<"
 		InfoFrame.Visible = true
 		local list = remoteLogs[idx]
@@ -3602,6 +3687,12 @@ function addToList(event, remote, argsPack, results, callType)
 		for i = 1, n do
 			args[i] = argsPack[i]
 		end
+		-- [FIX U1-DEEPPIPE #1] deep ctx HARUS disalin eksplisit dari sumber:
+		-- loop di atas hanya menyalin indeks 1..n, sehingga `args.deep`
+		-- (set oleh hook) sebelumnya hilang sebelum masuk log.
+		if type(argsPack.deep) == "table" then
+			args.deep = argsPack.deep
+		end
 	end
 	local isClientEvent = event and results == nil
 	local name = remote.Name
@@ -3613,17 +3704,20 @@ function addToList(event, remote, argsPack, results, callType)
 		remoteButtons[newIdx] = rButton.Number
 		remoteArgs[newIdx] = args
 		local scriptRef = nil
-		if isSynapse() and type(getcallingscript) == "function" then
+		-- [FIX U2-CAPS #6] getcallingscript diperiksa lewat kapabilitasnya
+		-- sendiri — ketersediaan decompile TIDAK menjadi syarat.
+		if tstate.capabilities and tstate.capabilities.callingScript then
 			local okScript, s = pcall(getcallingscript)
 			if okScript then scriptRef = s end
 		end
 		remoteScripts[newIdx] = scriptRef or rawget(getfenv(0), "script")
 		remoteLogs[newIdx] = { { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep } }
-		rButton:SetAttribute("TurtleSpyRemoteIndex", newIdx)
+		rButton:SetAttribute("ArchelonSpyRemoteIndex", newIdx)
 		rButton.Parent = RemoteScrollFrame
 		rButton.Visible = true
 		local numberTextsize = MeasureText(rButton.Number.Text, rButton.Number.TextSize, rButton.Number.Font)
-		rButton.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
+		rButton.RemoteName.Position = UDim2.new(0, 49, 0, 0)
+		rButton.RemoteName.Size = UDim2.new(0, 160, 0, 30)
 		if name then
 			rButton.RemoteName.Text = name
 		end
@@ -3634,8 +3728,8 @@ function addToList(event, remote, argsPack, results, callType)
 				db = Instance.new("TextLabel")
 				db.Name = "DeepBadge"
 				db.BackgroundTransparency = 1
-				db.Position = UDim2.new(0, 178, 0, 4)
-				db.Size = UDim2.new(0, 24, 0, 18)
+				db.Position = UDim2.new(0, 214, 0, 6)
+				db.Size = UDim2.new(0, 16, 0, 18)
 				db.ZIndex = 4
 				db.Font = Enum.Font.SourceSansBold
 				db.Text = "D"
@@ -3643,13 +3737,24 @@ function addToList(event, remote, argsPack, results, callType)
 				db.TextSize = 14
 				db.Parent = rButton
 			end
-			db.Visible = (deepCapture == true)
+			-- [FIX U1-DEEPPIPE #12] badge D hanya bila call terakhir
+			-- remote ini benar-benar punya deep ctx (ok), bukan sekadar
+			-- deepCapture aktif.
+			do
+				local lg = remoteLogs[newIdx]
+				local lastCtx = lg and lg[#lg] and lg[#lg].deep or nil
+				db.Visible = (type(lastCtx) == "table" and lastCtx.ok == true)
+			end
+			-- [FIX U3-BADGE C3] simpan referensi badge per-index: else-branch
+			-- tidak perlu bergantung pada Parent-chain Number→rButton.
+			tstate.visDeepBadges = tstate.visDeepBadges or {}
+			tstate.visDeepBadges[newIdx] = db
 		end
 		if not event then
 			rButton.RemoteIcon.Image = functionImage
 		end
 		buttonOffset = buttonOffset + 35
-		rButton.Position = UDim2.new(0.0912, 0, 0, buttonOffset)
+		rButton.Position = UDim2.new(0, 10, 0, buttonOffset)
 		if #remotes > 8 then
 			scrollSizeOffset = scrollSizeOffset + 35
 			RemoteScrollFrame.CanvasSize = UDim2.new(0, 0, 0, scrollSizeOffset)
@@ -3662,10 +3767,28 @@ function addToList(event, remote, argsPack, results, callType)
 		end
 		table.insert(list, { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep })
 		remoteButtons[i].Text = tostring(#list)
+		-- [FIX U3-BADGE C] badge D di-refresh dari call TERBARU remote ini
+		-- (remote yang sudah terdaftar): indikator tidak lagi tertinggal
+		-- saat capture berhasil/gagal pada call berikutnya.
+		do
+			-- [FIX U3-BADGE C2/C3] refresh badge: preferensi referensi
+			-- tersimpan tstate.visDeepBadges[i] (tidak bergantung Parent-chain
+			-- Number→rButton); fallback Parent-chain bila belum ada.
+			local db = (tstate.visDeepBadges and tstate.visDeepBadges[i]) or nil
+			if not db then
+				local btnRow = remoteButtons[i]
+				local btnHost = (typeof(btnRow) == "Instance") and btnRow.Parent or nil
+				db = btnHost and btnHost:FindFirstChild("DeepBadge") or nil
+			end
+			if db then
+				local lastCtx = list[#list] and list[#list].deep or nil
+				db.Visible = (type(lastCtx) == "table" and lastCtx.ok == true)
+			end
+		end
 		local numberTextsize = MeasureText(remoteButtons[i].Text, remoteButtons[i].TextSize, remoteButtons[i].Font)
 		if remoteButtons[i].Parent then
-			remoteButtons[i].Parent.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
-			remoteButtons[i].Parent.RemoteName.Size = UDim2.new(0, math.max(20, 149 - numberTextsize.X), 0, 26)
+			remoteButtons[i].Parent.RemoteName.Position = UDim2.new(0, 49, 0, 0)
+			remoteButtons[i].Parent.RemoteName.Size = UDim2.new(0, 160, 0, 30)
 		end
 		remoteArgs[i] = args
 		if not callLocked and lookingAt and lookingAt == remote and lookingAtButton == remoteButtons[i] and InfoFrame.Visible then
@@ -3733,10 +3856,10 @@ CloseInfoFrame.MouseButton1Click:Connect(function()
 end);
 OpenInfoFrame.MouseButton1Click:Connect(function()
 	if not InfoFrame.Visible then
-		mainFrame.Size = UDim2.new(0, 760, 0, 35);
+		mainFrame.Size = UDim2.new(0, 760, 0, 415);
 		OpenInfoFrame.Text = "<";
 	elseif RemoteScrollFrame.Visible then
-		mainFrame.Size = UDim2.new(0, 207, 0, 35);
+		mainFrame.Size = UDim2.new(0, 285, 0, 415);
 		OpenInfoFrame.Text = ">";
 	end;
 	InfoFrame.Visible = not InfoFrame.Visible;
@@ -3744,15 +3867,15 @@ OpenInfoFrame.MouseButton1Click:Connect(function()
 end);
 Minimize.MouseButton1Click:Connect(function()
 	if RemoteScrollFrame.Visible then
-		mainFrame.Size = UDim2.new(0, 207, 0, 35);
+		mainFrame.Size = UDim2.new(0, 285, 0, 415);
 		OpenInfoFrame.Text = "<";
 		InfoFrame.Visible = false;
 	elseif InfoFrameOpen then
-		mainFrame.Size = UDim2.new(0, 760, 0, 35);
+		mainFrame.Size = UDim2.new(0, 760, 0, 415);
 		OpenInfoFrame.Text = "<";
 		InfoFrame.Visible = true;
 	else
-		mainFrame.Size = UDim2.new(0, 207, 0, 35);
+		mainFrame.Size = UDim2.new(0, 285, 0, 415);
 		OpenInfoFrame.Text = ">";
 		InfoFrame.Visible = false;
 	end;
@@ -3760,7 +3883,7 @@ Minimize.MouseButton1Click:Connect(function()
 end);
 table.insert(connections, mouse.KeyDown:Connect(function(key)
 	if key:lower() == settings.Keybind:lower() then
-		TurtleSpyGUI.Enabled = not TurtleSpyGUI.Enabled;
+		ArchelonSpyGUI.Enabled = not ArchelonSpyGUI.Enabled;
 	end;
 end));
 if tstate.directColonSupported == nil then
@@ -3778,9 +3901,20 @@ if not directHookState.fireServer and hookFunction then
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return
 			end
-			local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
+			-- [FIX U3-POLICY B] SATU kebijakan seragam utk semua jalur hook:
+			-- ctx hasil USAHA capture selalu disimpan (status jujur ada di
+			-- dalamnya, termasuk FAIL); beda dari 'tidak ada data Deep Trace'
+			-- (args.deep == nil, karena deepCapture off). Konsisten dgn
+			-- installNamecall.
+			local deep
+			if deepCapture then
+				local okD, d = pcall(captureDeepContext)
+				if okD and type(d) == "table" then
+					deep = d
+				end
+			end
 			local results = table.pack(oldFireServer(self, ...))
-			if deep and deep.ok then
+			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
@@ -3810,9 +3944,16 @@ if not directHookState.unreliableFireServer and hookFunction and type(baseUnreli
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return
 			end
-			local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
+			-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
+			local deep
+			if deepCapture then
+				local okD, d = pcall(captureDeepContext)
+				if okD and type(d) == "table" then
+					deep = d
+				end
+			end
 			local results = table.pack(oldUnreliableFireServer(self, ...))
-			if deep and deep.ok then
+			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
@@ -3842,9 +3983,16 @@ if not directHookState.invokeServer and hookFunction then
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return nil
 			end
-			local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
+			-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
+			local deep
+			if deepCapture then
+				local okD, d = pcall(captureDeepContext)
+				if okD and type(d) == "table" then
+					deep = d
+				end
+			end
 			local results = table.pack(oldInvokeServer(self, ...))
-			if deep and deep.ok then
+			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
@@ -3879,12 +4027,12 @@ end
 refreshBlockNamecall()
 
 -- ============================================================
--- [PATCH MCP] installTurtleSpyMCP — REKONSTRUKSI LENGKAP
+-- [PATCH MCP] installArchelonSpyMCP — REKONSTRUKSI LENGKAP
 -- Bagian ini sebelumnya terpotong di file asli. Saya rekonstruksi
 -- berdasarkan potongan yang ada + fungsi yang direferensikan.
 -- Semua fungsi MCP bekerja sama dengan UI yang sudah ada.
 -- ============================================================
-local function installTurtleSpyMCP()
+local function installArchelonSpyMCP()
 	local options = type(tstate.mcpOptions) == "table" and tstate.mcpOptions or {}
 	tstate.mcpOptions = options
 	if options.allowUIAccess == nil then
@@ -4059,7 +4207,11 @@ local function installTurtleSpyMCP()
 	end
 
 	local function describeRemote(remote, index)
-		if not isRemoteInstance(remote) then
+		-- [PATCH INTG C1] MCP kini menerima Bindable juga (browser listing
+		-- sudah mengambil dari getRemoteInstances yang mencakup bindable;
+		-- representasi & pengelolaan lewat bridge jadi konsisten).
+		if not (isRemoteInstance(remote)
+			or (tstate.visBindables and tstate.visBindables.isBindableInstance and tstate.visBindables.isBindableInstance(remote))) then
 			return nil
 		end
 		local logs = index and remoteLogs[index] or nil
@@ -4083,7 +4235,8 @@ local function installTurtleSpyMCP()
 	end
 
 	local function resolveRemote(ref)
-		if isRemoteInstance(ref) then
+		if isRemoteInstance(ref)
+			or (tstate.visBindables and tstate.visBindables.isBindableInstance and tstate.visBindables.isBindableInstance(ref)) then
 			return ref, table.find(remotes, ref)
 		end
 
@@ -4189,6 +4342,32 @@ local function installTurtleSpyMCP()
 			end
 			return true, table.pack()
 		end
+		-- [PATCH INTG C2] invokeRemote jalur Bindable: Fire (satu arah) /
+		-- Invoke (sinkron, hasil dikembalikan ke pemanggil MCP).
+		if tstate.visBindables and tstate.visBindables.isBindableInstance and tstate.visBindables.isBindableInstance(remote) then
+			if isA(remote, "BindableEvent") then
+				local okE, errE = pcall(function()
+					remote:Fire(table.unpack(argsPack, 1, n))
+				end)
+				if not okE then
+					return false, tostring(errE)
+				end
+				return true, table.pack()
+			end
+			if isA(remote, "BindableFunction") then
+				local results = table.pack(pcall(function()
+					return remote:Invoke(table.unpack(argsPack, 1, n))
+				end))
+				if not results[1] then
+					return false, tostring(results[2])
+				end
+				local out = { n = results.n - 1 }
+				for i = 2, results.n do
+					out[i - 1] = results[i]
+				end
+				return true, out
+			end
+		end
 		return false, "unsupported remote type"
 	end
 
@@ -4217,10 +4396,34 @@ local function installTurtleSpyMCP()
 				else
 					text = buildArgsTable(args) .. "firesignal(" .. evtPath .. ", unpack(args, 1, args.n or #args))"
 				end
+			elseif callType == "Bindable:Fire" then
+				-- [FIX U2-CODE #7] BindableEvent:Fire = pemanggilan LOKAL —
+				-- konsisten dgn preview lokal updateCodeDisplay (bukan :FireServer).
+				local call = ":Fire"
+				if n == 0 then
+					text = path .. call .. "()"
+				else
+					text = buildArgsTable(args) .. path .. call .. "(unpack(args, 1, args.n or #args))"
+				end
+			elseif callType == "Bindable:Invoke" then
+				-- [FIX U2-CODE #7] BindableFunction:Invoke = LOKAL + sinkron,
+				-- hasil dibinding ke variabel — konsisten preview lokal.
+				local call = ":Invoke"
+				if n == 0 then
+					text = "local ret = " .. path .. call .. "()\n-- ret: hasil Invoke (sinkron)"
+				else
+					text = buildArgsTable(args) .. "local ret = " .. path .. call .. "(unpack(args, 1, args.n or #args))\n-- ret: hasil Invoke (sinkron)"
+				end
 			else
 				local call = (callType == "InvokeServer" and ":InvokeServer") or ":FireServer"
 				if callType == nil and isA(remote, "RemoteFunction") then
 					call = ":InvokeServer"
+				end
+				if callType == nil and isA(remote, "BindableEvent") then
+					call = ":Fire"
+				end
+				if callType == nil and isA(remote, "BindableFunction") then
+					call = ":Invoke"
 				end
 				if n == 0 then
 					text = path .. call .. "()"
@@ -4242,7 +4445,7 @@ local function installTurtleSpyMCP()
 	local bridge = type(tstate.mcp) == "table" and tstate.mcp or {}
 	tstate.mcp = bridge
 
-	bridge.name = "Turtle Spy MCP Bridge"
+	bridge.name = "Archelon Spy Local Bridge (MCP-style)" -- [FIX DS-MCPDOC] honest: API lokal, bukan protokol MCP penuh
 	bridge.version = 2
 	-- [PATCH KRITIK B4] jujur: ini API LOKAL Lua on-memory (bukan transport
 	-- MCP JSON-RPC sejati). Kind menandai bentuk nyatanya.
@@ -4626,7 +4829,7 @@ local function installTurtleSpyMCP()
 		callLocked = false
 		RemoteScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 287)
 		CallsScroll.Visible = false
-		syncTurtleStateCollections()
+		syncArchelonStateCollections()
 		record("clear", "logs and rules")
 		return { ok = true }
 	end
@@ -4635,15 +4838,15 @@ local function installTurtleSpyMCP()
 		record("ui", options.allowUIAccess == true and "granted" or "metadata")
 		local info = {
 			ok = true,
-			hasUI = typeof(TurtleSpyGUI) == "Instance",
-			enabled = typeof(TurtleSpyGUI) == "Instance" and TurtleSpyGUI.Enabled or false,
+			hasUI = typeof(ArchelonSpyGUI) == "Instance",
+			enabled = typeof(ArchelonSpyGUI) == "Instance" and ArchelonSpyGUI.Enabled or false,
 			allowUIAccess = options.allowUIAccess == true,
 		}
-		if typeof(TurtleSpyGUI) == "Instance" then
-			info.name = TurtleSpyGUI.Name
-			info.parentClassName = TurtleSpyGUI.Parent and TurtleSpyGUI.Parent.ClassName or nil
+		if typeof(ArchelonSpyGUI) == "Instance" then
+			info.name = ArchelonSpyGUI.Name
+			info.parentClassName = ArchelonSpyGUI.Parent and ArchelonSpyGUI.Parent.ClassName or nil
 			if options.allowUIAccess == true then
-				info.instance = TurtleSpyGUI
+				info.instance = ArchelonSpyGUI
 			end
 		end
 		return info
@@ -4681,10 +4884,10 @@ local function installTurtleSpyMCP()
 
 	for _, target in targets do
 		pcall(function()
-			target.TURTLESPY_MCP = bridge
-			target.TurtleSpyMCP = bridge
-			target.TSPY_MCP = bridge
-			target.TURTLESPY_MCP_OPTIONS = options
+			target.ARCHELONSPY_MCP = bridge
+			target.ArchelonSpyMCP = bridge
+			target.ASPY_MCP = bridge
+			target.ARCHELONSPY_MCP_OPTIONS = options
 		end)
 	end
 
@@ -4697,7 +4900,7 @@ end
 -- [PATCH 11] Urutan eksekusi: cleanup dulu, baru install MCP
 -- Mencegah kalau MCP error, cleanup tidak pernah ter-set
 -- ============================================================
-syncTurtleStateCollections()
+syncArchelonStateCollections()
 
 tstate.cleanup = function()
 	tstate.enabled = false;
@@ -4710,20 +4913,29 @@ tstate.cleanup = function()
 		for _, target in targets do
 			if type(target) == "table" then
 				pcall(function()
-					if rawget(target, "TURTLESPY_MCP") == mcpBridge then
-						target.TURTLESPY_MCP = nil
+					if rawget(target, "ARCHELONSPY_MCP") == mcpBridge then
+						target.ARCHELONSPY_MCP = nil
 					end
-					if rawget(target, "TurtleSpyMCP") == mcpBridge then
-						target.TurtleSpyMCP = nil
+					if rawget(target, "ArchelonSpyMCP") == mcpBridge then
+						target.ArchelonSpyMCP = nil
 					end
-					if rawget(target, "TSPY_MCP") == mcpBridge then
-						target.TSPY_MCP = nil
+					if rawget(target, "ASPY_MCP") == mcpBridge then
+						target.ASPY_MCP = nil
 					end
 				end)
 			end
 		end
 	end
-	tstate.spamRemote.disconnect()
+	-- [PATCH INTG D] pulihkan hook Bindable sebelum GUI dihancurkan:
+	-- tanpa ini hook lama tertinggal & pemasangan ulang gagal diam-diam.
+	-- [FIX U3-RESTORE E] guard: fungsi opsional bisa tidak ada (partial
+	-- load / versi beda) — cleanup tetap lanjut tanpa error.
+	if type(tstate.visRestoreBindables) == "function" then
+		pcall(tstate.visRestoreBindables)
+	end
+	if tstate.spamRemote and type(tstate.spamRemote.disconnect) == "function" then
+		pcall(tstate.spamRemote.disconnect)
+	end
 	for _, c in connections do
 		pcall(function()
 			c:Disconnect()
@@ -4808,9 +5020,9 @@ tstate.cleanup = function()
 	wrappedClientInvoke = {}
 	wrappedInvokeCallbacks = {}
 	_origClientInvoke = {}
-	if TurtleSpyGUI and TurtleSpyGUI.Parent then
+	if ArchelonSpyGUI and ArchelonSpyGUI.Parent then
 		pcall(function()
-			TurtleSpyGUI:Destroy()
+			ArchelonSpyGUI:Destroy()
 		end)
 	end
 end;
@@ -4862,7 +5074,7 @@ local function refreshMCPPanel()
 		row.Size = UDim2.new(0, 509, 0, 17)
 		row.ZIndex = 42
 		row.Font = Enum.Font.SourceSans
-		row.Text = "// belum ada aktivitas MCP — panggil helper (mis. TURTLESPY_MCP.ping())"
+		row.Text = "// belum ada aktivitas MCP — panggil helper (mis. ARCHELONSPY_MCP.ping())"
 		row.TextColor3 = Color3.fromRGB(127, 143, 166)
 		row.TextSize = 13
 		row.TextXAlignment = Enum.TextXAlignment.Left
@@ -4929,7 +5141,7 @@ MCPRefresh.MouseButton1Click:Connect(function()
 end)
 
 -- hook record(): badge diperbarui oleh poll ringan di bawah (record adalah
--- local di installTurtleSpyMCP sehingga tidak bisa di-hook langsung).
+-- local di installArchelonSpyMCP sehingga tidak bisa di-hook langsung).
 -- [PATCH KRITIK B3] poll diberi stop-flag; tstate.cleanup() mematikan poll
 -- (sebelumnya loop yatim terus berjalan setelah GUI dihancurkan).
 tstate.visPollAlive = true
@@ -4975,30 +5187,36 @@ end
 tstate.visBindableToggle = tstate.visBuildBindables()
 
 tstate.visHookBindables = function()
-if tstate.visBindableHooked then return end
+-- [PATCH INTG E] status hook TERPISAH per metode — jujur bila hanya
+-- salah satu terpasang (tidak lagi satu flag gabungan yang menyesatkan).
+if tstate.visBindFireHooked and tstate.visBindInvokeHooked then return end
 if type(hookFunction) ~= "function" then return end
 local _bb = tstate.visBindables
 if not _bb or type(_bb.baseFire) ~= "function" then return end
 local oldFireB, oldInvokeB
-local hookedFire = hookClone(function(self, ...)
-	if tstate.enabled and typeof(self) == "Instance"
-		and self:IsA("BindableEvent") and tstate.bindableScan and not safeCheckCaller() then
-		local args = table.pack(...)
-		local results = table.pack(oldFireB(self, ...))
-		if tstate.visBindableHandler then
-			tstate.visBindableHandler(self, "fire", args, results)
+if not tstate.visBindFireHooked then
+	local hookedFire = hookClone(function(self, ...)
+		if tstate.enabled and typeof(self) == "Instance"
+			and self:IsA("BindableEvent") and tstate.bindableScan and not safeCheckCaller() then
+			local args = table.pack(...)
+			local results = table.pack(oldFireB(self, ...))
+			if tstate.visBindableHandler then
+				tstate.visBindableHandler(self, "fire", args, results)
+			end
+			return table.unpack(results, 1, results.n)
 		end
-		return table.unpack(results, 1, results.n)
+		return oldFireB(self, ...)
+	end)
+	local okF, prevF = pcall(hookFunction, _bb.baseFire, hookedFire)
+	if okF and prevF then
+		oldFireB = prevF
+		tstate.oldBindableFire = tstate.oldBindableFire or prevF
+		tstate.visBindFireHooked = true
+		-- [FIX U3-RESTORE E] simpan hook yg terpasang utk verifikasi restore.
+		tstate.visBindableFireHook = hookedFire
 	end
-	return oldFireB(self, ...)
-end)
-local okF, prevF = pcall(hookFunction, _bb.baseFire, hookedFire)
-if okF and prevF then
-	oldFireB = prevF
-	tstate.oldBindableFire = tstate.oldBindableFire or prevF
-	tstate.visBindableHooked = true
 end
-if type(_bb.baseInvoke) == "function" then
+if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
 	local hookedInvoke = hookClone(function(self, ...)
 		if tstate.enabled and typeof(self) == "Instance"
 			and self:IsA("BindableFunction") and tstate.bindableScan and not safeCheckCaller() then
@@ -5015,9 +5233,72 @@ if type(_bb.baseInvoke) == "function" then
 	if okI and prevI then
 		oldInvokeB = prevI
 		tstate.oldBindableInvoke = tstate.oldBindableInvoke or prevI
-		tstate.visBindableHooked = true
+		tstate.visBindInvokeHooked = true
+		-- [FIX U3-RESTORE E] simpan hook yg terpasang utk verifikasi restore.
+		tstate.visBindableInvokeHook = hookedInvoke
 	end
 end
+-- flag lama dipertahankan sebagai derived (compat): true hanya bila
+-- KEDUanya terpasang
+tstate.visBindableHooked = (tstate.visBindFireHooked == true and tstate.visBindInvokeHooked == true)
+end
+
+-- [PATCH INTG D] pemulihan hook Bindable yang bersih: dipanggil dari
+-- tstate.cleanup() — pulihkan Fire & Invoke satu per satu, reset flag.
+tstate.visRestoreBindables = function()
+-- [FIX U3-RESTORE E] verifikasi PASCA-restore, bukan sekadar pcall-ok:
+-- hookFunction(base, old) mengembalikan fungsi yang TERPASANG saat itu;
+-- bila return ~= hook yang kita pasang, hook lama kita sudah tidak aktif
+-- -> restore terkonfirmasi. Bila return == hook kita (hook tak terganti)
+-- atau verifikasi tak bisa dilakukan -> status "unverified", referensi
+-- & flag DIPERTAHANKAN (tidak ada klaim sukses palsu).
+local _bb = tstate.visBindables
+if not _bb then return end
+local fireRestored, invokeRestored = false, false
+local fireStatus, invokeStatus = "not hooked", "not hooked"
+if tstate.visBindFireHooked and tstate.oldBindableFire and type(hookFunction) == "function" and type(_bb.baseFire) == "function" then
+	local okF, replaced = pcall(hookFunction, _bb.baseFire, tstate.oldBindableFire)
+	if okF and type(replaced) == "function" then
+		-- hook terpasang sebelum restore = hasil call ini; restore sukses
+		-- bila hook yang terpasang itu BUKAN hook yang pernah kita pasang.
+		local stillOurHook = (tstate.visBindableFireHook and replaced == tstate.visBindableFireHook)
+		if not stillOurHook then
+			tstate.visBindFireHooked = false
+			tstate.oldBindableFire = nil
+			tstate.visBindableFireHook = nil
+			fireRestored = true
+			fireStatus = "restored"
+		else
+			fireStatus = "unverified (hook still active)"
+		end
+	else
+		fireStatus = "restore failed"
+	end
+end
+if tstate.visBindInvokeHooked and tstate.oldBindableInvoke and type(hookFunction) == "function" and type(_bb.baseInvoke) == "function" then
+	local okI, replaced = pcall(hookFunction, _bb.baseInvoke, tstate.oldBindableInvoke)
+	if okI and type(replaced) == "function" then
+		local stillOurHook = (tstate.visBindableInvokeHook and replaced == tstate.visBindableInvokeHook)
+		if not stillOurHook then
+			tstate.visBindInvokeHooked = false
+			tstate.oldBindableInvoke = nil
+			tstate.visBindableInvokeHook = nil
+			invokeRestored = true
+			invokeStatus = "restored"
+		else
+			invokeStatus = "unverified (hook still active)"
+		end
+	else
+		invokeStatus = "restore failed"
+	end
+end
+if fireRestored and invokeRestored then
+	tstate.visBindableHooked = false
+end
+tstate.visBindableRestoreReport = {
+	fire = fireStatus,
+	invoke = invokeStatus,
+}
 end
 
 tstate.visBindableHandler = function(self, method, args, results)
@@ -5095,5 +5376,958 @@ tstate.visWireScriptInfo()
 
 -- Install MCP + bypass Adonis — dibungkus pcall agar script tetap
 -- jalan kalau ada error di environment tertentu
-pcall(installTurtleSpyMCP)
+-- ============================================================
+-- [FIX DS-SCRIPTSCAN] Script Scanner — fitur TERPISAH (kritik DeepSeek #3):
+-- scan script game (bukan hanya script pemanggil remote yang tercatat).
+-- Sumber scan: Descendants game + getscriptbytecode/getscriptinfo bila ada.
+-- ============================================================
+tstate.visBuildScriptScan = function()
+local panel = Instance.new("Frame")
+panel.Name = "ScriptScanPanel"
+panel.Parent = mainFrame
+panel.BackgroundColor3 = Color3.fromRGB(13, 17, 23)
+panel.BorderSizePixel = 0
+panel.Position = UDim2.new(0, 207, 0, 0)
+panel.Size = UDim2.new(0, 553, 0, 322)
+panel.ZIndex = 35
+panel.Visible = false
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = panel
+local title = Instance.new("TextLabel")
+title.Name = "ScriptScanTitle"
+title.Parent = panel
+title.BackgroundTransparency = 1
+title.Position = UDim2.new(0, 14, 0, 8)
+title.Size = UDim2.new(0, 300, 0, 26)
+title.ZIndex = 36
+title.Font = Enum.Font.Code
+title.Text = "// SCRIPT SCANNER"
+title.TextColor3 = Color3.fromRGB(0, 209, 178)
+title.TextSize = 20
+title.TextXAlignment = Enum.TextXAlignment.Left
+local sub = Instance.new("TextLabel")
+sub.Name = "ScriptScanSub"
+sub.Parent = panel
+sub.BackgroundTransparency = 1
+sub.Position = UDim2.new(0, 14, 0, 32)
+sub.Size = UDim2.new(0, 400, 0, 16)
+sub.ZIndex = 36
+sub.Font = Enum.Font.SourceSans
+sub.Text = "Scan script di game: name, class, path, bytecode info"
+sub.TextColor3 = Color3.fromRGB(127, 143, 166)
+sub.TextSize = 12
+sub.TextXAlignment = Enum.TextXAlignment.Left
+local search = Instance.new("TextBox")
+search.Name = "ScriptScanSearch"
+search.Parent = panel
+search.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+search.BorderSizePixel = 0
+search.Position = UDim2.new(0, 14, 0, 54)
+search.Size = UDim2.new(0, 525, 0, 24)
+search.ZIndex = 36
+search.Font = Enum.Font.SourceSans
+search.PlaceholderText = "filter script by name..."
+search.Text = ""
+search.TextColor3 = Color3.fromRGB(250, 251, 255)
+search.TextSize = 13
+local searchCorner = Instance.new("UICorner")
+searchCorner.CornerRadius = UDim.new(0, 6)
+searchCorner.Parent = search
+local list = Instance.new("ScrollingFrame")
+list.Name = "ScriptScanList"
+list.Parent = panel
+list.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+list.BorderSizePixel = 0
+list.Position = UDim2.new(0, 14, 0, 84)
+list.Size = UDim2.new(0, 525, 0, 192)
+list.ZIndex = 36
+list.CanvasSize = UDim2.new(0, 0, 0, 0)
+list.ScrollBarThickness = 6
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 6)
+listCorner.Parent = list
+local status = Instance.new("TextLabel")
+status.Name = "ScriptScanStatus"
+status.Parent = panel
+status.BackgroundTransparency = 1
+status.Position = UDim2.new(0, 14, 0, 280)
+status.Size = UDim2.new(0, 525, 0, 16)
+status.ZIndex = 36
+status.Font = Enum.Font.SourceSans
+status.Text = "idle"
+status.TextColor3 = Color3.fromRGB(127, 143, 166)
+status.TextSize = 12
+status.TextXAlignment = Enum.TextXAlignment.Left
+local close = Instance.new("TextButton")
+close.Name = "ScriptScanClose"
+close.Parent = panel
+close.BackgroundColor3 = Color3.fromRGB(53, 59, 72)
+close.BorderSizePixel = 0
+close.Position = UDim2.new(0, 499, 0, 8)
+close.Size = UDim2.new(0, 40, 0, 22)
+close.ZIndex = 36
+close.Font = Enum.Font.SourceSans
+close.Text = "X"
+close.TextColor3 = Color3.fromRGB(250, 251, 255)
+close.TextSize = 14
+close.MouseButton1Click:Connect(function()
+	panel.Visible = false
+end)
+return { panel = panel, search = search, list = list, status = status }
+end
+local ScriptScan = tstate.visBuildScriptScan()
+tstate.visScriptScan = ScriptScan
+
+-- [FIX DS-SCRIPTSCAN] wiring: tombol row + filter + scan logic
+tstate.visWireScriptScan = function()
+local btn = InfoButtonsScroll:FindFirstChild("ScriptScanBtn")
+if not btn then return end
+local panel = tstate.visScriptScan.panel
+local search = tstate.visScriptScan.search
+local list = tstate.visScriptScan.list
+local status = tstate.visScriptScan.status
+
+local function scanScripts(filter)
+	filter = tostring(filter or ""):lower()
+	for _, c in list:GetChildren() do
+		if c:IsA("TextButton") and c.Name == "SSRow" then
+			c:Destroy()
+		end
+	end
+	local n = 4
+	local count = 0
+	local seen = {}
+	local scanFn = game.GetDescendants
+	local okDesc, all = pcall(function() return game:GetDescendants() end)
+	if okDesc and type(all) == "table" then
+		for i = 1, math.min(#all, 20000) do
+			local inst = all[i]
+			local cn = typeof(inst) == "Instance" and inst.ClassName or ""
+			if cn == "LocalScript" or cn == "ModuleScript" or cn == "Script" then
+				count = count + 1
+				local nm = tostring(inst.Name)
+				if filter == "" or nm:lower():find(filter, 1, true) then
+					local pOk, path = pcall(GetFullPathOfAnInstance, inst)
+					local row = Instance.new("TextButton")
+					row.Name = "SSRow"
+					row.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+					row.BorderSizePixel = 0
+					row.Position = UDim2.new(0, 4, 0, n)
+					row.Size = UDim2.new(0, 517, 0, 22)
+					row.ZIndex = 37
+					row.Font = Enum.Font.SourceSans
+					row.Text = "  " .. nm .. "  [" .. cn .. "]"
+					row.TextColor3 = Color3.fromRGB(250, 251, 255)
+					row.TextSize = 13
+					row.TextXAlignment = Enum.TextXAlignment.Left
+					row.Parent = list
+					row.MouseButton1Click:Connect(function()
+						-- [FIX U2-SCAN #11] jujur: kita hanya memeriksa
+						-- ketersediaan API bytecode, bukan membaca isinya.
+						status.Text = "path: " .. tostring(pOk and path or "?")
+							.. "  |  bytecode API: "
+							.. (type(getscriptbytecode) == "function" and "available (not inspected)" or "not available")
+					end)
+					local rc = Instance.new("UICorner")
+					rc.CornerRadius = UDim.new(0, 4)
+					rc.Parent = row
+					n = n + 26
+				end
+			end
+			if n > 4000 then break end
+		end
+	end
+	list.CanvasSize = UDim2.new(0, 0, 0, math.max(n, 192))
+	status.Text = "scanned " .. tostring(count) .. " scripts"
+end
+
+btn.MouseButton1Click:Connect(function()
+	panel.Visible = not panel.Visible
+	if panel.Visible then
+		scanScripts(search.Text)
+	end
+end)
+search.FocusLost:Connect(function(enter)
+	if enter then
+		scanScripts(search.Text)
+	end
+end)
+end
+tstate.visWireScriptScan()
+
+-- ============================================================
+-- [FIX DS-CLOSURESPY] Closure Spy — fitur TERPISAH (kritik DeepSeek #4):
+-- scan closure via getgc(), tampil upv/cons/protos per closure dipilih.
+-- ============================================================
+tstate.visBuildClosureSpy = function()
+local panel = Instance.new("Frame")
+panel.Name = "ClosureSpyPanel"
+panel.Parent = mainFrame
+panel.BackgroundColor3 = Color3.fromRGB(13, 17, 23)
+panel.BorderSizePixel = 0
+panel.Position = UDim2.new(0, 207, 0, 0)
+panel.Size = UDim2.new(0, 553, 0, 322)
+panel.ZIndex = 35
+panel.Visible = false
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = panel
+local title = Instance.new("TextLabel")
+title.Name = "ClosureSpyTitle"
+title.Parent = panel
+title.BackgroundTransparency = 1
+title.Position = UDim2.new(0, 14, 0, 8)
+title.Size = UDim2.new(0, 300, 0, 26)
+title.ZIndex = 36
+title.Font = Enum.Font.Code
+title.Text = "// CLOSURE SPY"
+title.TextColor3 = Color3.fromRGB(0, 209, 178)
+title.TextSize = 20
+title.TextXAlignment = Enum.TextXAlignment.Left
+local sub = Instance.new("TextLabel")
+sub.Name = "ClosureSpySub"
+sub.Parent = panel
+sub.BackgroundTransparency = 1
+sub.Position = UDim2.new(0, 14, 0, 32)
+sub.Size = UDim2.new(0, 400, 0, 16)
+sub.ZIndex = 36
+sub.Font = Enum.Font.SourceSans
+sub.Text = "Scan closure via getgc(): upvalues, constants, protos"
+sub.TextColor3 = Color3.fromRGB(127, 143, 166)
+sub.TextSize = 12
+sub.TextXAlignment = Enum.TextXAlignment.Left
+local search = Instance.new("TextBox")
+search.Name = "ClosureSpySearch"
+search.Parent = panel
+search.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+search.BorderSizePixel = 0
+search.Position = UDim2.new(0, 14, 0, 54)
+search.Size = UDim2.new(0, 525, 0, 24)
+search.ZIndex = 36
+search.Font = Enum.Font.SourceSans
+search.PlaceholderText = "filter by upvalue/constant..."
+search.Text = ""
+search.TextColor3 = Color3.fromRGB(250, 251, 255)
+search.TextSize = 13
+local searchCorner = Instance.new("UICorner")
+searchCorner.CornerRadius = UDim.new(0, 6)
+searchCorner.Parent = search
+local list = Instance.new("ScrollingFrame")
+list.Name = "ClosureSpyList"
+list.Parent = panel
+list.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+list.BorderSizePixel = 0
+list.Position = UDim2.new(0, 14, 0, 84)
+list.Size = UDim2.new(0, 525, 0, 192)
+list.ZIndex = 36
+list.CanvasSize = UDim2.new(0, 0, 0, 0)
+list.ScrollBarThickness = 6
+local listCorner = Instance.new("UICorner")
+listCorner.CornerRadius = UDim.new(0, 6)
+listCorner.Parent = list
+local status = Instance.new("TextLabel")
+status.Name = "ClosureSpyStatus"
+status.Parent = panel
+status.BackgroundTransparency = 1
+status.Position = UDim2.new(0, 14, 0, 280)
+status.Size = UDim2.new(0, 525, 0, 16)
+status.ZIndex = 36
+status.Font = Enum.Font.SourceSans
+status.Text = "idle"
+status.TextColor3 = Color3.fromRGB(127, 143, 166)
+status.TextSize = 12
+status.TextXAlignment = Enum.TextXAlignment.Left
+local close = Instance.new("TextButton")
+close.Name = "ClosureSpyClose"
+close.Parent = panel
+close.BackgroundColor3 = Color3.fromRGB(53, 59, 72)
+close.BorderSizePixel = 0
+close.Position = UDim2.new(0, 499, 0, 8)
+close.Size = UDim2.new(0, 40, 0, 22)
+close.ZIndex = 36
+close.Font = Enum.Font.SourceSans
+close.Text = "X"
+close.TextColor3 = Color3.fromRGB(250, 251, 255)
+close.TextSize = 14
+close.MouseButton1Click:Connect(function()
+	panel.Visible = false
+end)
+return { panel = panel, search = search, list = list, status = status }
+end
+local ClosureSpyUI = tstate.visBuildClosureSpy()
+tstate.visClosureSpy = ClosureSpyUI
+
+-- [FIX DS-CLOSURESPY] wiring: tombol row + scan getgc()
+tstate.visWireClosureSpy = function()
+local btn = InfoButtonsScroll:FindFirstChild("ClosureBtn")
+if not btn then return end
+local panel = tstate.visClosureSpy.panel
+local search = tstate.visClosureSpy.search
+local list = tstate.visClosureSpy.list
+local status = tstate.visClosureSpy.status
+
+local function scanClosures(filter)
+	filter = tostring(filter or ""):lower()
+	-- [FIX U3-CLOSURE D] rescan: hapus baris closure (TextButton) DAN sisa
+	-- panel detail (TextLabel) — detail lama tidak lagi tertinggal.
+	for _, c in list:GetChildren() do
+		if (c:IsA("TextButton") or c:IsA("TextLabel")) and c.Name == "CSRow" then
+			c:Destroy()
+		end
+	end
+	local n = 4
+	local count = 0
+	local gcf = getgc or (debug and debug.getgc)
+	if type(gcf) ~= "function" then
+		status.Text = "getgc not available on this executor"
+		list.CanvasSize = UDim2.new(0, 0, 0, 192)
+		return
+	end
+	local okGC, gctab = pcall(gcf, false)
+	if not okGC or type(gctab) ~= "table" then
+		status.Text = "getgc() failed: " .. tostring(gctab)
+		return
+	end
+	local maxRows = 200
+	for i = 1, #gctab do
+		local value = gctab[i]
+		if type(value) == "function" then
+			local okI, info
+			local dbg = debug
+			local getInfo = (dbg and (dbg.info or dbg.getinfo)) or getinfo
+			if type(getInfo) ~= "function" then
+				-- [FIX U2-CLOSURE #9] bedakan: API tidak tersedia vs gagal.
+				info = nil
+			else
+				-- [FIX U2-CLOSURE #9] debug.info Luau return TUPLE (f,n,s,l):
+				-- mapping harus f=func n=name s=source l=line — BUKAN
+				-- {source=info} (mapping lama salah semua field).
+				local a, b, c, d
+				okI, a, b, c, d = pcall(getInfo, value, "fnsl")
+				if okI then
+					if type(a) == "table" then
+						info = a
+					else
+						info = { func = a, name = b, source = c, short_src = c, currentline = d }
+					end
+				end
+			end
+			-- [FIX U3-CLOSURE D] unavailable vs failed dibedakan jelas.
+			local src = (okI and info and (info.source or info.short_src)) or (okI and "?")
+				or (type(getInfo) == "function" and "(debug API failed)" or "(debug API not available)")
+			local nm = (okI and info and type(info.name) == "string" and info.name ~= "" and info.name) or "anonymous"
+			local label = tostring(nm) .. "  @  " .. tostring(src)
+			if filter == "" or label:lower():find(filter, 1, true) then
+				local row = Instance.new("TextButton")
+				row.Name = "CSRow"
+				row.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+				row.BorderSizePixel = 0
+				row.Position = UDim2.new(0, 4, 0, n)
+				row.Size = UDim2.new(0, 517, 0, 22)
+				row.ZIndex = 37
+				row.Font = Enum.Font.SourceSans
+				row.Text = "  " .. label
+				row.TextColor3 = Color3.fromRGB(250, 251, 255)
+				row.TextSize = 13
+				row.TextXAlignment = Enum.TextXAlignment.Left
+				row.Parent = list
+				local f = value
+				row.MouseButton1Click:Connect(function()
+					-- [FIX U3-CLOSURE D] tampil DETAIL upvalue/constant + status
+					-- per-API. Pesan status TIDAK dimasukkan ke tabel data
+					-- (jumlah murni data nyata); getupvalues bulk didukung
+					-- sebagai jalur utama, debug.getupvalue loop sbg fallback.
+					local function detailRow(y, text, color)
+						local r = Instance.new("TextLabel")
+						r.Name = "CSRow"
+						r.BackgroundTransparency = 1
+						r.Position = UDim2.new(0, 4, 0, y)
+						r.Size = UDim2.new(0, 517, 0, 17)
+						r.ZIndex = 37
+						r.Font = Enum.Font.SourceSans
+						r.Text = text
+						r.TextColor3 = color or Color3.fromRGB(250, 251, 255)
+						r.TextSize = 12
+						r.TextXAlignment = Enum.TextXAlignment.Left
+						r.Parent = list
+						return 19
+					end
+					local ups = {}
+					local upvNote = nil
+					local bulkUpv = getupvalues
+					local getUpv = (dbg and dbg.getupvalue) or getupvalue
+					if type(bulkUpv) == "function" then
+						local okB, map = pcall(bulkUpv, f)
+						if okB and type(map) == "table" then
+							for k, v in pairs(map) do
+								if k ~= "env" and k ~= "_ENV" then
+									ups[#ups + 1] = tostring(k) .. " = " .. tostring(v)
+								end
+								if #ups >= 30 then
+									break
+								end
+							end
+							if #ups == 0 then
+								upvNote = "// upvalues: captured — none (empty)"
+							end
+						else
+							upvNote = "// getupvalues call failed: " .. tostring(map)
+						end
+					elseif type(getUpv) == "function" then
+						for j = 1, 60 do
+							local okU, un, uv = pcall(getUpv, f, j)
+							if okU and un then
+								ups[#ups + 1] = tostring(un) .. " = " .. tostring(uv)
+							else
+								break
+							end
+						end
+						if #ups == 0 then
+							upvNote = "// upvalues: captured — none (empty)"
+						end
+					else
+						upvNote = "// upvalue API not available on this executor"
+					end
+					local cons = {}
+					local consNote = nil
+					if type(getconstants) ~= "function" then
+						consNote = "// constant API not available on this executor"
+					else
+						local okC, cl = pcall(getconstants, f)
+						if okC and type(cl) == "table" then
+							for j = 1, math.min(#cl, 30) do
+								cons[#cons + 1] = tostring(cl[j])
+							end
+							if #cons == 0 then
+								consNote = "// constants: captured — none (empty)"
+							end
+						else
+							consNote = "// getconstants call failed: " .. tostring(cl)
+						end
+					end
+					local protoCount = "API n/a"
+					if type(getprotos) == "function" then
+						local okP, protos = pcall(getprotos, f)
+						protoCount = (okP and type(protos) == "table") and tostring(#protos) or ("failed: " .. tostring(protos))
+					end
+					-- [FIX U3-CLOSURE D] render detail (clear baris lama dulu);
+					-- note status dirender TERPISAH dari data — jumlah data
+					-- murni hasil capture nyata.
+					for _, c2 in list:GetChildren() do
+						if (c2:IsA("TextButton") or c2:IsA("TextLabel")) and c2.Name == "CSRow" then
+							c2:Destroy()
+						end
+					end
+					local y = 4
+					y = detailRow(y, "// upvalues (" .. tostring(#ups) .. "):") + 1
+					for i2 = 1, math.min(#ups, 30) do
+						local t2 = ups[i2]
+						if #t2 > 90 then t2 = t2:sub(1, 87) .. "..." end
+						y = detailRow(y, "  [" .. i2 .. "] " .. t2)
+					end
+					if #ups > 30 then
+						y = detailRow(y, "  ... " .. tostring(#ups - 30) .. " more") + 1
+					end
+					if upvNote then
+						y = detailRow(y, upvNote, Color3.fromRGB(127, 143, 166)) + 1
+					end
+					y = detailRow(y, "// constants (" .. tostring(#cons) .. "):") + 1
+					for i2 = 1, math.min(#cons, 30) do
+						local t2 = cons[i2]
+						if #t2 > 90 then t2 = t2:sub(1, 87) .. "..." end
+						y = detailRow(y, "  [" .. i2 .. "] " .. t2)
+					end
+					if #cons > 30 then
+						y = detailRow(y, "  ... " .. tostring(#cons - 30) .. " more") + 1
+					end
+					if consNote then
+						y = detailRow(y, consNote, Color3.fromRGB(127, 143, 166)) + 1
+					end
+					y = detailRow(y, "// protos: " .. protoCount) + 1
+					list.CanvasSize = UDim2.new(0, 0, 0, math.max(y + 8, 192))
+					status.Text = "detail: " .. tostring(#ups) .. " upv, "
+						.. tostring(#cons) .. " cons — see list"
+				end)
+				local rc = Instance.new("UICorner")
+				rc.CornerRadius = UDim.new(0, 4)
+				rc.Parent = row
+				n = n + 26
+				count = count + 1
+				if count >= maxRows then break end
+			end
+		end
+		if n > 4000 then break end
+	end
+	list.CanvasSize = UDim2.new(0, 0, 0, math.max(n, 192))
+	status.Text = "scanned " .. tostring(count) .. " closures"
+end
+
+btn.MouseButton1Click:Connect(function()
+	panel.Visible = not panel.Visible
+	if panel.Visible then
+		scanClosures(search.Text)
+	end
+end)
+search.FocusLost:Connect(function(enter)
+	if enter then
+		scanClosures(search.Text)
+	end
+end)
+end
+tstate.visWireClosureSpy()
+
+-- ============================================================
+-- [FIX DS-SCRIPTSCAN] + [FIX DS-CLOSURESPY] tombol fitur row 286
+-- (function-scope: tidak menambah local main-chunk)
+-- ============================================================
+tstate.visBuildFeatBtns = function()
+local scanBtn = Instance.new("TextButton")
+scanBtn.Name = "ScriptScanBtn"
+scanBtn.Parent = InfoButtonsScroll
+scanBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+scanBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
+scanBtn.Position = UDim2.new(0, 10, 0, 286)
+scanBtn.Size = UDim2.new(0, 248, 0, 22)
+scanBtn.ZIndex = 15
+scanBtn.Font = Enum.Font.SourceSans
+scanBtn.Text = "Script Scanner"
+scanBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
+scanBtn.TextSize = 14
+local spyBtn = Instance.new("TextButton")
+spyBtn.Name = "ClosureBtn"
+spyBtn.Parent = InfoButtonsScroll
+spyBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+spyBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
+spyBtn.Position = UDim2.new(0, 267, 0, 286)
+spyBtn.Size = UDim2.new(0, 248, 0, 22)
+spyBtn.ZIndex = 15
+spyBtn.Font = Enum.Font.SourceSans
+spyBtn.Text = "Closure Spy"
+spyBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
+spyBtn.TextSize = 14
+end
+tstate.visBuildFeatBtns()
+
+-- [ARCH-GUI-VISUAL] Gemini-inspired visual/layout pass.
+-- Only GUI instances, styling, and presentation geometry are changed here.
+-- Remote capture, hook, logging, and data-processing code are not modified.
+do
+	local Theme = {
+		Bg = Color3.fromRGB(22, 27, 34),
+		Header = Color3.fromRGB(28, 34, 43),
+		Surface = Color3.fromRGB(33, 40, 50),
+		SurfaceAlt = Color3.fromRGB(16, 20, 26),
+		Border = Color3.fromRGB(52, 61, 74),
+		Accent = Color3.fromRGB(0, 209, 178),
+		Text = Color3.fromRGB(235, 240, 245),
+		TextDim = Color3.fromRGB(139, 148, 158),
+		Red = Color3.fromRGB(232, 65, 80),
+		RedBg = Color3.fromRGB(58, 28, 36),
+	}
+
+	local function addCorner(gui, radius)
+		if gui and gui:IsA("GuiObject") and not gui:FindFirstChildOfClass("UICorner") then
+			local c = Instance.new("UICorner")
+			c.CornerRadius = UDim.new(0, radius or 6)
+			c.Parent = gui
+		end
+	end
+
+	local function addStroke(gui, color, thickness)
+		if gui and gui:IsA("GuiObject") and not gui:FindFirstChildOfClass("UIStroke") then
+			local st = Instance.new("UIStroke")
+			st.Color = color or Theme.Border
+			st.Thickness = thickness or 1
+			st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+			st.Parent = gui
+		end
+	end
+
+	local function setPanel(panel, pos, size, accent)
+		if not panel then return end
+		panel.Position = pos
+		panel.Size = size
+		panel.BackgroundColor3 = Theme.SurfaceAlt
+		panel.BorderSizePixel = 0
+		addCorner(panel, 8)
+		addStroke(panel, accent and Theme.Accent or Theme.Border, 1)
+	end
+
+	-- Main shell and title bar.
+	mainFrame.Position = UDim2.new(0.5, -380, 0.5, -207)
+	mainFrame.Size = UDim2.new(0, 760, 0, 415)
+	mainFrame.BackgroundColor3 = Theme.Bg
+	mainFrame.BorderSizePixel = 0
+	mainFrame.ClipsDescendants = true
+	mainFrame.Active = true
+	mainFrame.Draggable = true
+	addCorner(mainFrame, 10)
+	addStroke(mainFrame, Theme.Border, 1)
+
+	Header.Parent = mainFrame
+	Header.Position = UDim2.new(0, 0, 0, 0)
+	Header.Size = UDim2.new(1, 0, 0, 40)
+	Header.BackgroundColor3 = Theme.Header
+	Header.BorderSizePixel = 0
+	Header.ZIndex = 50
+	Header.Active = true
+	addCorner(Header, 10)
+
+	HeaderShading.Position = UDim2.new(0, 0, 1, -1)
+	HeaderShading.Size = UDim2.new(1, 0, 0, 1)
+	HeaderShading.BackgroundColor3 = Theme.Border
+	HeaderShading.BorderSizePixel = 0
+	HeaderShading.ZIndex = 51
+
+	ImageButton.Parent = Header
+	ImageButton.Position = UDim2.new(0, 14, 0.5, -9)
+	ImageButton.Size = UDim2.new(0, 18, 0, 18)
+	ImageButton.ImageColor3 = Color3.fromRGB(76, 209, 55)
+	ImageButton.ZIndex = 52
+
+	HeaderTextLabel.Parent = Header
+	HeaderTextLabel.Position = UDim2.new(0, 40, 0, 0)
+	HeaderTextLabel.Size = UDim2.new(0, 150, 0, 40)
+	HeaderTextLabel.BackgroundTransparency = 1
+	HeaderTextLabel.Font = Enum.Font.GothamBold
+	HeaderTextLabel.Text = "ARCHELON SPY"
+	HeaderTextLabel.TextColor3 = Theme.Text
+	HeaderTextLabel.TextSize = 18
+	HeaderTextLabel.TextXAlignment = Enum.TextXAlignment.Left
+	HeaderTextLabel.ZIndex = 52
+
+	local keyBadge = Instance.new("TextLabel")
+	keyBadge.Name = "KeybindBadge"
+	keyBadge.Parent = Header
+	keyBadge.Size = UDim2.new(0, 26, 0, 22)
+	keyBadge.Position = UDim2.new(0, 194, 0.5, -11)
+	keyBadge.BackgroundColor3 = Theme.Surface
+	keyBadge.BorderSizePixel = 0
+	keyBadge.Font = Enum.Font.Code
+	keyBadge.Text = tostring(settings.Keybind or "P")
+	keyBadge.TextColor3 = Theme.Text
+	keyBadge.TextSize = 12
+	keyBadge.ZIndex = 52
+	addCorner(keyBadge, 5)
+	addStroke(keyBadge, Theme.Border, 1)
+
+	Minimize.Parent = Header
+	Minimize.Position = UDim2.new(1, -66, 0.5, -13)
+	Minimize.Size = UDim2.new(0, 26, 0, 26)
+	Minimize.BackgroundColor3 = Theme.Surface
+	Minimize.BorderSizePixel = 0
+	Minimize.Text = "-"
+	Minimize.TextColor3 = Theme.Text
+	Minimize.Font = Enum.Font.GothamBold
+	Minimize.TextSize = 18
+	Minimize.ZIndex = 52
+	addCorner(Minimize, 6)
+
+	CloseInfoFrame.Parent = Header
+	CloseInfoFrame.Position = UDim2.new(1, -36, 0.5, -13)
+	CloseInfoFrame.Size = UDim2.new(0, 26, 0, 26)
+	CloseInfoFrame.BackgroundColor3 = Theme.Surface
+	CloseInfoFrame.BorderSizePixel = 0
+	CloseInfoFrame.Text = "X"
+	CloseInfoFrame.TextColor3 = Theme.Text
+	CloseInfoFrame.Font = Enum.Font.GothamBold
+	CloseInfoFrame.TextSize = 14
+	CloseInfoFrame.ZIndex = 52
+	addCorner(CloseInfoFrame, 6)
+
+	OpenInfoFrame.Parent = Header
+	OpenInfoFrame.Visible = true
+	OpenInfoFrame.Position = UDim2.new(0, 230, 0.5, -11)
+	OpenInfoFrame.Size = UDim2.new(0, 22, 0, 22)
+	OpenInfoFrame.BackgroundColor3 = Theme.Surface
+	OpenInfoFrame.BorderSizePixel = 0
+	OpenInfoFrame.TextColor3 = Theme.TextDim
+	OpenInfoFrame.Font = Enum.Font.GothamBold
+	OpenInfoFrame.TextSize = 13
+	OpenInfoFrame.ZIndex = 52
+	addCorner(OpenInfoFrame, 5)
+	addStroke(OpenInfoFrame, Theme.Border, 1)
+
+	-- Two-column body: remote list on the left, selected-remote details on the right.
+	RemoteScrollFrame.Parent = mainFrame
+	RemoteScrollFrame.Position = UDim2.new(0, 0, 0, 40)
+	RemoteScrollFrame.Size = UDim2.new(0, 285, 0, 375)
+	RemoteScrollFrame.BackgroundColor3 = Theme.SurfaceAlt
+	RemoteScrollFrame.BorderSizePixel = 0
+	RemoteScrollFrame.ScrollBarThickness = 5
+	RemoteScrollFrame.ScrollBarImageColor3 = Theme.Border
+	RemoteScrollFrame.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Right
+
+	RemoteButton.Size = UDim2.new(0, 263, 0, 30)
+	RemoteButton.BackgroundColor3 = Theme.Surface
+	RemoteButton.BorderSizePixel = 0
+	RemoteButton.Font = Enum.Font.GothamMedium
+	RemoteButton.TextColor3 = Theme.Text
+	RemoteButton.TextSize = 12
+	RemoteButton.AutoButtonColor = true
+	addCorner(RemoteButton, 6)
+	addStroke(RemoteButton, Theme.Border, 1)
+
+	RemoteIcon.Position = UDim2.new(0, 7, 0.5, -7)
+	RemoteIcon.Size = UDim2.new(0, 14, 0, 14)
+	Number.Position = UDim2.new(0, 27, 0.5, -8)
+	Number.Size = UDim2.new(0, 18, 0, 16)
+	Number.BackgroundTransparency = 1
+	Number.Font = Enum.Font.Code
+	Number.TextColor3 = Theme.Accent
+	Number.TextSize = 11
+	RemoteName.Position = UDim2.new(0, 49, 0, 0)
+	RemoteName.Size = UDim2.new(1, -82, 1, 0)
+	RemoteName.Font = Enum.Font.GothamMedium
+	RemoteName.TextColor3 = Theme.Text
+	RemoteName.TextSize = 12
+	ExpandButton.Position = UDim2.new(1, -27, 0.5, -11)
+	ExpandButton.Size = UDim2.new(0, 22, 0, 22)
+	ExpandButton.BackgroundColor3 = Theme.SurfaceAlt
+	ExpandButton.BorderSizePixel = 0
+	ExpandButton.Font = Enum.Font.GothamBold
+	ExpandButton.TextColor3 = Theme.Text
+	ExpandButton.TextSize = 14
+	addCorner(ExpandButton, 5)
+
+	FrameDivider.Parent = mainFrame
+	FrameDivider.Position = UDim2.new(0, 285, 0, 40)
+	FrameDivider.Size = UDim2.new(0, 1, 0, 375)
+	FrameDivider.BackgroundColor3 = Theme.Border
+	FrameDivider.BorderSizePixel = 0
+	FrameDivider.ZIndex = 12
+
+	InfoFrame.Parent = mainFrame
+	InfoFrame.Position = UDim2.new(0, 286, 0, 40)
+	InfoFrame.Size = UDim2.new(0, 474, 0, 375)
+	InfoFrame.BackgroundColor3 = Theme.Bg
+	InfoFrame.BorderSizePixel = 0
+	InfoFrame.Visible = true
+	InfoFrame.ZIndex = 6
+
+	InfoFrameHeader.Visible = false
+	InfoTitleShading.Visible = false
+	InfoFrameHeader.Size = UDim2.new(0, 474, 0, 30)
+	InfoFrameHeader.BackgroundColor3 = Theme.Header
+	InfoFrameHeader.BorderSizePixel = 0
+	InfoTitleShading.Size = UDim2.new(0, 474, 0, 30)
+	InfoTitleShading.BackgroundColor3 = Theme.Header
+	InfoTitleShading.BorderSizePixel = 0
+	InfoHeaderText.Position = UDim2.new(0, 14, 0, 0)
+	InfoHeaderText.Size = UDim2.new(0, 446, 0, 30)
+	InfoHeaderText.BackgroundTransparency = 1
+	InfoHeaderText.Font = Enum.Font.GothamBold
+	InfoHeaderText.Text = "Info: Select a remote"
+	InfoHeaderText.TextColor3 = Theme.Text
+	InfoHeaderText.TextSize = 15
+	InfoHeaderText.TextXAlignment = Enum.TextXAlignment.Left
+
+	CodeFrame.Position = UDim2.new(0, 14, 0, 43)
+	CodeFrame.Size = UDim2.new(0, 446, 0, 154)
+	CodeFrame.BackgroundColor3 = Theme.SurfaceAlt
+	CodeFrame.BorderSizePixel = 0
+	CodeFrame.ScrollBarThickness = 5
+	CodeFrame.ScrollBarImageColor3 = Theme.Border
+	addCorner(CodeFrame, 8)
+	addStroke(CodeFrame, Theme.Border, 1)
+	Code.Position = UDim2.new(0, 8, 0, 6)
+	Code.Size = UDim2.new(0, 430, 0, 138)
+	Code.BackgroundTransparency = 1
+	Code.Font = Enum.Font.Code
+	Code.TextColor3 = Theme.Text
+	Code.TextSize = 13
+
+	InfoButtonsScroll.Position = UDim2.new(0, 14, 0, 205)
+	InfoButtonsScroll.Size = UDim2.new(0, 446, 0, 117)
+	InfoButtonsScroll.BackgroundTransparency = 1
+	InfoButtonsScroll.BorderSizePixel = 0
+	InfoButtonsScroll.ScrollBarThickness = 5
+	InfoButtonsScroll.ScrollBarImageColor3 = Theme.Border
+	CallsScroll.Position = InfoButtonsScroll.Position
+	CallsScroll.Size = InfoButtonsScroll.Size
+	CallsScroll.BackgroundColor3 = Theme.SurfaceAlt
+	CallsScroll.BorderSizePixel = 0
+	CallsScroll.ScrollBarThickness = 5
+	CallsScroll.ScrollBarImageColor3 = Theme.Border
+	CallButton.Size = UDim2.new(0, 505, 0, 28)
+	CallButton.BackgroundColor3 = Theme.Surface
+	CallButton.BorderSizePixel = 0
+	CallButton.Font = Enum.Font.GothamMedium
+	CallButton.TextColor3 = Theme.Text
+	CallButton.TextSize = 12
+	addCorner(CallButton, 6)
+	addStroke(CallButton, Theme.Border, 1)
+
+	if tstate.visMoreBtnsHint then
+		tstate.visMoreBtnsHint.Position = UDim2.new(0, 14, 0, 324)
+		tstate.visMoreBtnsHint.Size = UDim2.new(0, 525, 0, 14)
+		tstate.visMoreBtnsHint.TextColor3 = Theme.TextDim
+		tstate.visMoreBtnsHint.Font = Enum.Font.Gotham
+	end
+
+	-- All existing auxiliary panels stay attached to the detail column.
+	-- Their child offsets are scaled to fit the narrower right-hand column.
+	local function fitPanel(panel, accent)
+		if not panel then return end
+		local sx = 474 / 553
+		setPanel(panel, UDim2.new(0, 286, 0, 40), UDim2.new(0, 474, 0, 375), accent)
+		for _, child in ipairs(panel:GetDescendants()) do
+			if child:IsA("GuiObject") then
+				local pos, size = child.Position, child.Size
+				child.Position = UDim2.new(pos.X.Scale, math.floor(pos.X.Offset * sx + 0.5), pos.Y.Scale, pos.Y.Offset)
+				child.Size = UDim2.new(size.X.Scale, math.floor(size.X.Offset * sx + 0.5), size.Y.Scale, size.Y.Offset)
+			end
+		end
+	end
+	fitPanel(ConditionsFrame, false)
+	fitPanel(tstate.visMCPPanel, false)
+	fitPanel(tstate.visScriptPanel, false)
+	fitPanel(mainFrame:FindFirstChild("ScriptScanPanel"), false)
+	fitPanel(mainFrame:FindFirstChild("ClosureSpyPanel"), false)
+	fitPanel(Deep.DeepTraceFrame, true)
+
+	-- Give the selected-remote content a matching inner width.
+	local innerWidth = 446
+	CodeFrame.Size = UDim2.new(0, innerWidth, 0, 154)
+	Code.Size = UDim2.new(0, innerWidth - 16, 0, 138)
+	CodeFrame.CanvasSize = UDim2.new(0, innerWidth, 0, 154)
+	InfoButtonsScroll.Size = UDim2.new(0, innerWidth, 0, 117)
+	CallsScroll.Size = InfoButtonsScroll.Size
+	CallButton.Size = UDim2.new(0, innerWidth - 20, 0, 28)
+	if tstate.visMoreBtnsHint then
+		tstate.visMoreBtnsHint.Visible = false
+	end
+	-- Footer controls keep their original callbacks while moving out of the scroll area.
+	PathModeBtn.Parent = InfoFrame
+	PathModeBtn.Position = UDim2.new(0, 12, 0, 344)
+	PathModeBtn.Size = UDim2.new(0, 150, 0, 20)
+	PathModeBtn.BackgroundTransparency = 1
+	PathModeBtn.TextColor3 = Theme.TextDim
+	PathModeBtn.TextXAlignment = Enum.TextXAlignment.Left
+	ClientEventToggle.Parent = InfoFrame
+	ClientEventToggle.Position = UDim2.new(1, -146, 0, 344)
+	ClientEventToggle.Size = UDim2.new(0, 134, 0, 20)
+	ClientEventToggle.BackgroundTransparency = 1
+	ClientEventToggle.TextColor3 = Theme.TextDim
+	ClientEventToggle.TextXAlignment = Enum.TextXAlignment.Right
+	local footerDivider = Instance.new("Frame")
+	footerDivider.Name = "VisualFooterDivider"
+	footerDivider.Parent = InfoFrame
+	footerDivider.Position = UDim2.new(0, 14, 0, 340)
+	footerDivider.Size = UDim2.new(0, innerWidth, 0, 1)
+	footerDivider.BackgroundColor3 = Theme.Border
+	footerDivider.BorderSizePixel = 0
+	footerDivider.ZIndex = 14
+	Deep.DeepBtn.Parent = InfoFrame
+	Deep.DeepBtn.Position = UDim2.new(0, 12, 0, 320)
+	Deep.DeepBtn.Size = UDim2.new(0, 260, 0, 20)
+	Deep.DeepBtn.BackgroundTransparency = 1
+	Deep.DeepBtn.TextColor3 = Theme.Accent
+	Deep.DeepBtn.TextXAlignment = Enum.TextXAlignment.Left
+
+	-- Fit every remaining existing button/input horizontally while keeping its row and callback.
+	local sx = innerWidth / 525
+	for _, child in ipairs(InfoButtonsScroll:GetChildren()) do
+		if child:IsA("GuiObject") and child ~= PathModeBtn and child ~= ClientEventToggle and child ~= Deep.DeepBtn then
+			local pos, size = child.Position, child.Size
+			child.Position = UDim2.new(pos.X.Scale, math.floor(pos.X.Offset * sx + 0.5), pos.Y.Scale, pos.Y.Offset)
+			child.Size = UDim2.new(size.X.Scale, math.floor(size.X.Offset * sx + 0.5), size.Y.Scale, size.Y.Offset)
+		end
+	end
+
+	-- Deep Trace content uses the full inner width and extra vertical room.
+	if Deep.DeepListScroll then
+		Deep.DeepListScroll.Size = UDim2.new(0, innerWidth, 0, 240)
+		Deep.DeepListScroll.BackgroundColor3 = Theme.SurfaceAlt
+		Deep.DeepListScroll.ScrollBarImageColor3 = Theme.Accent
+	end
+	if Deep.DeepStatus then
+		Deep.DeepStatus.Position = UDim2.new(0, 12, 0, 340)
+		Deep.DeepStatus.Size = UDim2.new(0, innerWidth, 0, 20)
+		Deep.DeepStatus.TextColor3 = Theme.Accent
+	end
+
+	-- Centre independent windows and apply the same visual language.
+	BrowserHeader.Position = UDim2.new(0.5, -115, 0.5, -160)
+	BrowseExecFrame.Position = UDim2.new(0.5, -115, 0.5, -85)
+	for _, panel in ipairs({BrowserHeader, BrowseExecFrame}) do
+		panel.BackgroundColor3 = Theme.SurfaceAlt
+		panel.BorderSizePixel = 0
+		addCorner(panel, 8)
+		addStroke(panel, Theme.Accent, 1)
+	end
+
+	-- Restyle existing controls only; no new action controls or handlers are added.
+	for _, obj in ipairs(ArchelonSpyGUI:GetDescendants()) do
+		if obj:IsA("ScrollingFrame") then
+			obj.BorderSizePixel = 0
+			obj.ScrollBarThickness = math.min(obj.ScrollBarThickness, 5)
+			obj.ScrollBarImageColor3 = Theme.Border
+			if obj ~= RemoteScrollFrame and obj ~= InfoButtonsScroll then
+				obj.BackgroundColor3 = Theme.SurfaceAlt
+			end
+			addCorner(obj, 7)
+		elseif obj:IsA("TextButton") then
+			obj.BorderSizePixel = 0
+			obj.Font = Enum.Font.GothamMedium
+			obj.TextColor3 = Theme.Text
+			obj.AutoButtonColor = true
+			if obj.Name == "Block Remote" then
+				obj.BackgroundColor3 = Theme.RedBg
+				obj.TextColor3 = Theme.Red
+			elseif obj.Name == "CloseInfoFrame" or obj.Name == "CloseInfoFrame2" or obj.Name == "BrowseExecClose" or obj.Name == "CondClose" or obj.Name == "DeepClose" or obj.Name == "MCPClose" or obj.Name == "ScriptInfoClose" or obj.Name == "ClosureSpyClose" then
+				obj.BackgroundColor3 = Theme.Header
+			else
+				obj.BackgroundColor3 = Theme.Surface
+			end
+			addCorner(obj, 6)
+			addStroke(obj, Theme.Border, 1)
+		elseif obj:IsA("TextBox") then
+			obj.BorderSizePixel = 0
+			obj.BackgroundColor3 = Theme.Surface
+			obj.TextColor3 = Theme.Text
+			obj.Font = (obj.Name == "Code" or obj.Name == "BrowseExecArgsBox") and Enum.Font.Code or Enum.Font.Gotham
+			obj.TextSize = math.min(obj.TextSize, 14)
+			addCorner(obj, 6)
+			addStroke(obj, Theme.Border, 1)
+		elseif obj:IsA("TextLabel") then
+			if obj.Font ~= Enum.Font.Code then
+				obj.Font = Enum.Font.Gotham
+			end
+		end
+	end
+
+	if tstate.visMCPBadge then
+		tstate.visMCPBadge.ZIndex = 52
+		tstate.visMCPBadge.Position = UDim2.new(0, 265, 0.5, -10)
+	end
+
+	-- Reapply footer states after the generic button theme pass.
+	PathModeBtn.BackgroundTransparency = 1
+	PathModeBtn.TextColor3 = Theme.TextDim
+	PathModeBtn.TextSize = 11
+	ClientEventToggle.BackgroundTransparency = 1
+	ClientEventToggle.TextColor3 = Theme.TextDim
+	ClientEventToggle.TextSize = 11
+	Deep.DeepBtn.BackgroundTransparency = 1
+	Deep.DeepBtn.TextColor3 = Theme.Accent
+	Deep.DeepBtn.TextSize = 12
+
+	-- Reapply the primary hierarchy colors after generic child styling.
+	mainFrame.BackgroundColor3 = Theme.Bg
+	Header.BackgroundColor3 = Theme.Header
+	RemoteScrollFrame.BackgroundColor3 = Theme.SurfaceAlt
+	InfoFrame.BackgroundColor3 = Theme.Bg
+	CodeFrame.BackgroundColor3 = Theme.SurfaceAlt
+	InfoButtonsScroll.BackgroundTransparency = 1
+	InfoButtonsScroll.BackgroundColor3 = Theme.Bg
+	InfoHeaderText.TextColor3 = Theme.Text
+	local deepTitle = Deep.DeepTraceFrame and Deep.DeepTraceFrame:FindFirstChild("DeepTitle")
+	if deepTitle then deepTitle.TextColor3 = Theme.Accent end
+	if Deep.DeepSubtitle then Deep.DeepSubtitle.TextColor3 = Theme.TextDim end
+	if Deep.DeepStatus then Deep.DeepStatus.TextColor3 = Theme.Accent end
+end
+
+pcall(installArchelonSpyMCP)
 pcall(runAdonisBypass)
