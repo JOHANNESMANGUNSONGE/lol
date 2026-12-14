@@ -8,17 +8,57 @@ local __lt = (function()
 			return cached;
 		end;
 	end;
+	-- [FIX-SRV] ServiceResolver kini OPSIONAL: HttpGet dibungkus pcall; bila
+	-- gagal (situs down / offline / request diblokir executor), dipakai
+	-- fallback lokal (__lt.cs / __lt.cm / __lt.gs) sehingga script tetap load.
+	local function fallbackResolver()
+		local gs = function(name)
+			return game:GetService(name);
+		end;
+		return {
+			cs = function(name, clonerefFn)
+				local okSvc, svc = pcall(gs, name);
+				if not okSvc or typeof(svc) ~= "Instance" then
+					return nil;
+				end;
+				if type(clonerefFn) == "function" then
+					local okRef, ref = pcall(clonerefFn, svc);
+					if okRef then
+						return ref;
+					end;
+				end;
+				return svc;
+			end,
+			cm = function(name, method, ...)
+				local okSvc, svc = pcall(gs, name);
+				if not okSvc or typeof(svc) ~= "Instance" then
+					return nil;
+				end;
+				local m = svc[method];
+				if type(m) ~= "function" then
+					return nil;
+				end;
+				return m(svc, ...);
+			end,
+			gs = gs,
+		};
+	end;
+	local loaded;
 	local loader = loadstring or load;
-	if type(loader) ~= "function" then
-		error("Service resolver loader unavailable");
+	local okSource, source = pcall(function()
+		return game:HttpGet("https://ltseverydayyou.gitlab.io/ServiceResolver.luau");
+	end);
+	if okSource and type(source) == "string" and source ~= "" and type(loader) == "function" then
+		local okChunk, chunk = pcall(loader, source, "@ServiceResolver.luau");
+		if okChunk and type(chunk) == "function" then
+			local okRun, result = pcall(chunk);
+			if okRun and type(result) == "table" and type(result.cs) == "function" and type(result.gs) == "function" then
+				loaded = result;
+			end;
+		end;
 	end;
-	local resolver = loader(game:HttpGet("https://ltseverydayyou.gitlab.io/ServiceResolver.luau"), "@ServiceResolver.luau");
-	if type(resolver) ~= "function" then
-		error("Service resolver failed to compile");
-	end;
-	local loaded = resolver();
 	if type(loaded) ~= "table" then
-		error("Service resolver failed to load");
+		loaded = fallbackResolver();
 	end;
 	if cacheHost then
 		cacheHost.__lt_service_resolver = loaded;
@@ -158,6 +198,21 @@ local G = getgenv and getgenv() or _G;
 G.__aspy = G.__aspy or {};
 local tstate = G.__aspy;
 tstate.RunService = ClonedService("RunService");
+-- [FIX U2-CAPS #6] Kapabilitas executor DIPISAH (jangan asumsikan satu API
+-- ada -> lainnya ada). Didefinisikan SETELAH tstate dan disimpan sebagai field
+-- tstate (zero local main-chunk).
+tstate.capabilities = tstate.capabilities or {}
+tstate.refreshCapabilities = function()
+	local dbg = debug
+	tstate.capabilities.decompile = type(decompile) == "function"
+	tstate.capabilities.callingScript = type(getcallingscript) == "function"
+	tstate.capabilities.debugInfo = type((dbg and (dbg.info or dbg.getinfo)) or getinfo) == "function"
+	tstate.capabilities.upvalue = type((dbg and dbg.getupvalue) or getupvalue) == "function" or type(getupvalues) == "function"
+	tstate.capabilities.constant = type(getconstants) == "function"
+	tstate.capabilities.proto = type(getprotos) == "function"
+	return tstate.capabilities
+end
+tstate.refreshCapabilities()
 if tstate.cleanup then
 	pcall(tstate.cleanup);
 end;
@@ -180,16 +235,100 @@ local deepCapture = tstate.deepCapture
 -- local-variable main chunk (limit 200 di Luau/Roblox = penyebab GUI gagal load).
 local function buildDeepCapture()
 local function getUpvSafe(f, i)
+-- [FIX U4-UPVSAFE] return status triplet (n, v, state): "ok" |
+-- "failed" | "unavailable". Sebelumnya nil dikembalikan baik saat
+-- tidak ada upvalue berikutnya maupun saat panggilan API gagal —
+-- kegagalan API disalahartikan sebagai hasil kosong.
 	local dbg = debug
 	local getUpv = (dbg and dbg.getupvalue) or getupvalue
 	if type(getUpv) ~= "function" then
-		return nil
+		return nil, nil, "unavailable"
 	end
 	local ok, n, v = pcall(getUpv, f, i)
-	if ok then
-		return n, v
+	if not ok then
+		return nil, nil, "failed"
 	end
-	return nil
+	return n, v, "ok"
+end
+-- [DEEP-FRAMES] stack TERSTRUKTUR per-frame: array {func, name, source,
+-- line, level} — bisa di-render frame-by-frame & di-query, melengkapi
+-- ctx.stack (string traceback). Frame internal spy tampil jujur di level
+-- rendah; penomoran relatif terhadap struktur panggilan pcall di sini.
+local function captureStackFrames(maxFrames)
+	local dbg = debug
+	local infoFn = (dbg and (dbg.info or dbg.getinfo)) or getinfo
+	if type(infoFn) ~= "function" then
+		return nil
+	end
+	local frames = {}
+	for level = 2, (maxFrames or 30) + 2 do
+		local ok, a, b, c, d = pcall(infoFn, level, "fnsl")
+		if not ok then
+			break
+		end
+		local f, n, s, l
+		if type(a) == "table" then
+			f, n, s, l = a.func, a.name, a.short_src or a.source, a.currentline
+		else
+			f, n, s, l = a, b, c, d
+		end
+		if not f and not s then
+			break
+		end
+		frames[#frames + 1] = {
+			func = f,
+			name = (n and n ~= "") and n or "?",
+			source = s or "?",
+			line = l or -1,
+			level = level,
+		}
+	end
+	return frames
+end
+-- [DEEP-CONS] getconstants(fn) hanya memberi konstanta LEVEL ATAS fungsi itu.
+-- Rekursi getprotos (visited-set mencegah loop proto; batas depth 4 & total
+-- 200) ikut membaca konstanta closure di dalamnya. Return (array, rootOk):
+-- rootOk=false hanya bila getconstants pada ROOT gagal (state "failed"/"partial").
+local function collectConstantsDeep(fn, out, depth, visited)
+	out = out or {}
+	depth = depth or 0
+	visited = visited or {}
+	if depth > 4 or #out >= 200 then
+		return out, true
+	end
+	if visited[fn] then
+		return out, true
+	end
+	visited[fn] = true
+	local rootOk = true
+	local ok, cons = pcall(getconstants, fn)
+	if ok and type(cons) == "table" then
+		for i = 1, #cons do
+			if #out >= 200 then
+				break
+			end
+			local c = cons[i]
+			local tc = type(c)
+			if tc == "string" or tc == "number" or tc == "boolean" then
+				out[#out + 1] = c
+			elseif tc == "userdata" or tc == "table" then
+				out[#out + 1] = tostring(c)
+			end
+		end
+	else
+		rootOk = false
+	end
+	if type(getprotos) == "function" then
+		local okP, protos = pcall(getprotos, fn)
+		if okP and type(protos) == "table" then
+			for i = 1, #protos do
+				if type(protos[i]) == "function" then
+					collectConstantsDeep(protos[i], out, depth + 1, visited)
+				end
+			end
+		end
+	end
+	return out, rootOk
 end
 local function captureDeepContext()
 	-- [PATCH KRITIK A] Deep Trace jujur:
@@ -197,7 +336,7 @@ local function captureDeepContext()
 	--   (resmi: s l n a f). Tangani kedua bentuk (tuple Luau / table Lua).
 	-- * caller harus punya env terbaca (fe ~= nil) — frame tanpa env DITOLAK.
 	-- * ctx.status jujur: OK/PARTIAL/FAIL sesuai kelengkapan hasil.
-	local ctx = { ok = false, status = "FAIL" }
+	local ctx = { ok = false, fullOk = false, status = "FAIL" }
 	local dbg = debug
 	local getInfo = (dbg and (dbg.info or dbg.getinfo)) or getinfo
 	if type(getInfo) ~= "function" then
@@ -251,11 +390,16 @@ local function captureDeepContext()
 	ctx.name = (cinfo.name and cinfo.name ~= "") and cinfo.name or cinfo.what or "anonymous"
 	-- upvalues: executor bulk API (getupvalues) atau debug.getupvalue loop.
 	-- getupvalues(f) return map { [name]=value }; getupvalue(f,i) return n, v.
+	-- [FIX U3-DEEPSTATE A] state per-bagian: "ok"|"empty"|"unavailable"|"failed"
+	-- — tabel kosong TIDAK lagi dibaca sbg bukti keberhasilan.
 	local ups = {}
+	local upvState = "unavailable"
 	local bulk = getupvalues
+	local getUpvOne = (dbg and dbg.getupvalue) or getupvalue
 	if type(bulk) == "function" then
 		local ok, map = pcall(bulk, caller)
 		if ok and type(map) == "table" then
+			upvState = "ok"
 			for k, v in pairs(map) do -- [FIX TS-DEEP-2] was: for k, v in map do
 				if k ~= "env" and k ~= "_ENV" then
 					ups[#ups + 1] = { name = tostring(k), value = v }
@@ -264,54 +408,173 @@ local function captureDeepContext()
 					break
 				end
 			end
+		else
+			upvState = "failed"
 		end
-	end
-	if #ups == 0 then
+	elseif type(getUpvOne) == "function" then
+		-- [FIX U4-UPVLOOP] bedakan "tidak ada upvalue lagi" (clean
+		-- end) dari "panggilan API gagal" (failed). Sebagian terbaca
+		-- lalu gagal -> "partial", bukan "empty".
+		upvState = "ok"
 		for i = 1, 60 do
-			local n, v = getUpvSafe(caller, i)
-			if not n then
+			local n, v, st = getUpvSafe(caller, i)
+			if st == "failed" or st == "unavailable" then
+				upvState = (#ups > 0) and "partial" or st
 				break
+			end
+			if not n then
+				break -- clean end: tidak ada upvalue lagi
 			end
 			if n ~= "env" and n ~= "_ENV" then
 				ups[#ups + 1] = { name = n, value = v }
 			end
 		end
 	end
+	if upvState == "ok" and #ups == 0 then
+		upvState = "empty"
+	end
 	ctx.upvalues = ups
+	ctx.upvState = upvState
 	-- constants: executor API getconstants(f) return array literal
+	-- [FIX U3-DEEPSTATE A] state nyata: tabel di-set HANYA saat panggilan
+	-- berhasil; keberadaan tabel = bukti sukses, bukan asumsi.
+	-- [DEEP-CONS] diperdalam via proto-walk: rekursi getprotos ikut membaca
+	-- konstanta closure bersarang di dalam caller (lihat helper di atas).
+	local consState = "unavailable"
 	if type(getconstants) == "function" then
-		local ok, cons = pcall(getconstants, caller)
-		if ok and type(cons) == "table" then
-			local cl = {}
-			for i = 1, math.min(#cons, 96) do
-				local c = cons[i]
-				local tc = type(c)
-				if tc == "string" or tc == "number" or tc == "boolean" then
-					cl[#cl + 1] = c
-				elseif tc == "userdata" or tc == "table" then
-					cl[#cl + 1] = tostring(c)
-				end
+		local cl, rootOk = collectConstantsDeep(caller)
+		if #cl > 96 then
+			local trimmed = {}
+			for i = 1, 96 do
+				trimmed[i] = cl[i]
 			end
+			cl = trimmed
+		end
 		ctx.constants = cl
+		if not rootOk then
+			consState = (#cl > 0) and "partial" or "failed"
+		else
+			consState = (#cl == 0) and "empty" or "ok"
 		end
 	end
+	ctx.consState = consState
 	-- stack: debug.traceback mulai level 2 (skip frame internal)
+	-- [FIX U3-DEEPSTATE A] state nyata utk stack juga.
+	local stackState = "unavailable"
 	local tb = (dbg and dbg.traceback) or traceback
 	if type(tb) == "function" then
 		local ok, text = pcall(tb, "", 2)
 		if ok and type(text) == "string" then
 			ctx.stack = text:sub(1, 4000)
+			stackState = (#text > 0) and "ok" or "empty"
+		else
+			stackState = "failed"
 		end
 	end
+	-- [DEEP-FRAMES] frames TERSTRUKTUR (array per-frame). Bila traceback
+	-- string gagal tapi frames berhasil, stackState tetap jujur "ok"
+	-- (data stack memang ada, hanya bentuknya bukan string).
+	local frames = captureStackFrames(30)
+	if type(frames) == "table" and #frames > 0 then
+		ctx.frames = frames
+		if stackState ~= "ok" then
+			stackState = "ok"
+		end
+	end
+	ctx.stackState = stackState
+	-- [DEEP-LOCALS] locals = variabel yang HIDUP di stack frame caller saat
+	-- remote dipanggil — lebih kaya dari upvalues (yang hanya data tertangkap
+	-- closure). Kalibrasi level dilakukan ULANG dengan struktur panggilan yang
+	-- identik untuk debug.info & debug.getlocal (penomoran level debug berbeda
+	-- antar kedalaman panggilan — pakai callerLevel mentah bisa salah frame).
+	local locals = {}
+	local localsState = "unavailable"
+	local dbgGetLocal = dbg and dbg.getlocal
+	if type(dbgGetLocal) == "function" then
+		local lvl = nil
+		for candidate = 1, 16 do
+			local okF, f = pcall(getInfo, candidate, "f")
+			if not okF or f == nil then
+				break
+			end
+			if f == caller then
+				lvl = candidate
+				break
+			end
+		end
+		if lvl then
+			localsState = "ok"
+			for i = 1, 40 do
+				local okL, name, val = pcall(dbgGetLocal, lvl, i)
+				if not okL then
+					localsState = (#locals > 0) and "partial" or "failed"
+					break
+				end
+				if not name then
+					break
+				end
+				if name ~= "env" and name ~= "_ENV" then
+					locals[#locals + 1] = { name = name, value = val }
+				end
+			end
+		else
+			localsState = "failed"
+		end
+	elseif type(getlocals) == "function" then
+		local okL, map = pcall(getlocals, caller)
+		if okL and type(map) == "table" then
+			localsState = "ok"
+			for k, v in pairs(map) do
+				if k ~= "env" and k ~= "_ENV" then
+					locals[#locals + 1] = { name = tostring(k), value = v }
+				end
+				if #locals >= 40 then
+					break
+				end
+			end
+		else
+			localsState = "failed"
+		end
+	end
+	if localsState == "ok" and #locals == 0 then
+		localsState = "empty"
+	end
+	ctx.locals = locals
+	ctx.localsState = localsState
 	-- [KRITIK A3] status jujur berdasarkan kelengkapan hasil, bukan sekadar
 	-- caller ditemukan: PARTIAL bila ada bagian yang gagal/terbatas.
-	local haveUps = (ctx.upvalues and #ctx.upvalues > 0) or false
-	local haveCons = (ctx.constants and #ctx.constants > 0) or false
-	local haveStack = type(ctx.stack) == "string"
-	if ctx.ok and haveUps and haveCons and haveStack then
-		ctx.status = "OK"
-	elseif ctx.ok then
-		ctx.status = "PARTIAL (upv=" .. tostring(haveUps) .. " cons=" .. tostring(haveCons) .. " stack=" .. tostring(haveStack) .. ")"
+	-- [FIX U3-DEEPSTATE A] status FINAL hanya dari state per-bagian nyata:
+	-- OK / OK (empty) / PARTIAL / FAIL — tidak ada lagi kesimpulan dari
+	-- sekadar "tabel terinisialisasi".
+	-- [FIX U4-STATUS] stateRank memasukkan "partial" (sebagian terbaca
+	-- lalu gagal): ok=4, empty=3, partial=2, unavailable=1, failed=0.
+	-- PARTIAL kini membedakan penyebab. fullOk=true hanya bila SELURUH
+	-- sub-capture berjalan (worst >= 3) — dipakai DeepBadge agar
+	-- "caller ditemukan" tidak disamakan dengan "capture lengkap".
+	local function stateRank(s)
+		if s == "ok" then return 4 end
+		if s == "empty" then return 3 end
+		if s == "partial" then return 2 end
+		if s == "unavailable" then return 1 end
+		return 0
+	end
+	local sUp, sCons, sStack, sLoc = ctx.upvState, ctx.consState, ctx.stackState, ctx.localsState
+	if ctx.ok then
+		-- [DEEP-LOCALS] localsState ikut menentukan worst — status tetap jujur.
+		local worst = math.min(stateRank(sUp), stateRank(sCons), stateRank(sStack), stateRank(sLoc))
+		ctx.fullOk = (worst >= 3)
+		if worst == 4 then
+			ctx.status = "OK"
+		elseif worst == 3 then
+			-- semua sub-capture BERHASIL dijalankan; hasil memang bisa kosong
+			ctx.status = "OK (empty: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+		elseif worst == 2 then
+			ctx.status = "PARTIAL (partial capture: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+		elseif worst == 1 then
+			ctx.status = "PARTIAL (api unavailable: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+		else
+			ctx.status = "PARTIAL (failed: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+		end
 	end
 	return ctx
 end
@@ -536,6 +799,11 @@ tstate.BlockList = BlockList
 local connections = {}
 tstate.connections = connections
 
+-- [FIX-CLR] koneksi infrastruktur (keybind) dipisah dari `connections`:
+-- "Clear logs" mendisconnect semua `connections` — keybind tidak boleh ikut
+-- mati. Disimpan di tstate (main chunk sudah TEPAT di limit 200 local Luau).
+tstate.infraConnections = tstate.infraConnections or {}
+
 local unstacked = {}
 tstate.unstacked = unstacked
 
@@ -652,6 +920,24 @@ local function probeDirectNamecall()
 	return hit
 end
 
+-- [FIX-DL] helper: apakah hook direct TERVERIFIKASI probe sudah mencakup
+-- SEMUA jalur logging keluar (FireServer + Unreliable + InvokeServer)?
+-- Hook __namecall tidak perlu ikut logging bila true — dulu tiap panggilan
+-- remote tercatat DUA kali di executor yang mendukung hookfunction.
+-- Field tstate (bukan local): main chunk sudah tepat di limit 200 local.
+tstate.directHooksCoverLogging = function()
+	if tstate.directColonSupported ~= true then
+		return false
+	end
+	if not (directHookState.fireServer and directHookState.invokeServer) then
+		return false
+	end
+	if type(baseUnreliableFireServer) == "function" then
+		return directHookState.unreliableFireServer == true
+	end
+	return true
+end
+
 local function installNamecall(allowMetaFallback)
 	if tstate.namecallHooked then
 		return true
@@ -675,8 +961,17 @@ local function installNamecall(allowMetaFallback)
 				end
 				-- [FIX TS-HOOK] namecallLoggingRequired OR (deep+handler) -> capture.
 				-- Tanpa ini, flag tak pernah di-set -> DeepTrace selalu kosong.
-				local shouldLog = tstate.namecallLoggingRequired
-						or (deepCapture and tstate.handler ~= nil)
+				-- [FIX-DL] kecuali bila hook direct TERVERIFIKASI probe aktif untuk
+				-- class ini — logging cukup oleh hook direct (tiap panggilan tidak
+				-- lagi tercatat dua kali di executor yang mendukung hookfunction).
+				local directCovered = tstate.directColonSupported == true and (
+					(method == "fireserver"
+						and ((className == "RemoteEvent" and directHookState.fireServer)
+							or (className == "UnreliableRemoteEvent" and directHookState.unreliableFireServer)))
+					or (method == "invokeserver" and directHookState.invokeServer))
+				local shouldLog = not directCovered
+					and (tstate.namecallLoggingRequired
+						or (deepCapture and tstate.handler ~= nil))
 				if shouldLog then
 					local args = table.pack(...)
 					local deep
@@ -687,11 +982,24 @@ local function installNamecall(allowMetaFallback)
 							args.deep = d
 						end
 					end
-					local results = table.pack(old(self, ...))
+					-- [DEEP-ERRPATH] log juga jalur ERROR: bila old throw (mis.
+					-- InvokeServer timeout / error dari server), dulu log hilang
+					-- total. pcall -> hasil error ditandai -> rethrow (perilaku
+					-- caller game tetap sama).
+					local packed = table.pack(pcall(old, self, ...))
+					local results
+					if packed[1] then
+						results = table.pack(table.unpack(packed, 2, packed.n))
+					else
+						results = table.pack("--[[error]] " .. tostring(packed[2]))
+					end
 					if tstate.handler then
 						task.spawn(function()
 							pcall(tstate.handler, self, method, args, results)
 						end)
+					end
+					if not packed[1] then
+						error(packed[2], 0)
 					end
 					return table.unpack(results, 1, results.n)
 				end
@@ -735,8 +1043,9 @@ local function uninstallNamecall(force)
 		return true
 	end
 	-- [FIX TS-HOOK-3] jangan uninstall bila deep+handler masih aktif
+	-- [FIX-DL] ... kecuali hook direct terverifikasi sudah meng-cover logging
 	if not force and (tstate.namecallLoggingRequired or #BlockList > 0
-		or (deepCapture and tstate.handler ~= nil)) then
+		or (deepCapture and tstate.handler ~= nil and not tstate.directHooksCoverLogging())) then
 		return true
 	end
 	local old = tstate.oldNamecall
@@ -761,8 +1070,10 @@ end
 local function refreshBlockNamecall()
 	local blocking = #BlockList > 0
 	-- [FIX TS-HOOK-2] install hook bila deep+handler aktif walau tanpa blocklist
+	-- [FIX-DL] ... kecuali hook direct terverifikasi sudah meng-cover logging
+	-- semua jalur (namecall cukup dipakai untuk block list saja).
 	if tstate.namecallLoggingRequired or blocking
-		or (deepCapture and tstate.handler ~= nil) then
+		or (deepCapture and tstate.handler ~= nil and not tstate.directHooksCoverLogging()) then
 		return installNamecall(blocking)
 	end
 	return uninstallNamecall(false)
@@ -1797,7 +2108,7 @@ CondHint.Position = UDim2.new(0, 14, 0, 258);
 CondHint.Size = UDim2.new(0, 525, 0, 40);
 CondHint.ZIndex = 26;
 CondHint.Font = Enum.Font.SourceSans;
-CondHint.Text = "Match=Type uses typeof(arg). Match=Value uses a Lua expression (42, \"hi\", true). Click a row below to remove it.";
+CondHint.Text = "Match=Type uses typeof(arg). Match=Value uses a Lua expression (42, \"hi\", true) or /text/ for contains-match. Click a row to remove it.";
 CondHint.TextColor3 = Color3.fromRGB(127, 143, 166);
 CondHint.TextSize = 12;
 CondHint.TextWrapped = true;
@@ -1968,6 +2279,9 @@ local DeepSubtitle = Instance.new("TextLabel")
 local DeepClose = Instance.new("TextButton")
 local DeepPillsFrame = Instance.new("Frame")
 local DeepPillStack = Instance.new("TextButton")
+-- [DEEP-FRAMES]/[DEEP-LOCALS] pill baru: stack terstruktur & locals caller.
+local DeepPillFrames = Instance.new("TextButton")
+local DeepPillLocals = Instance.new("TextButton")
 local DeepPillUps = Instance.new("TextButton")
 local DeepPillCons = Instance.new("TextButton")
 local DeepPillInfo = Instance.new("TextButton")
@@ -2005,7 +2319,7 @@ DeepSubtitle.Position = UDim2.new(0, 14, 0, 32)
 DeepSubtitle.Size = UDim2.new(0, 480, 0, 16)
 DeepSubtitle.ZIndex = 36
 DeepSubtitle.Font = Enum.Font.Code
-DeepSubtitle.Text = "caller context > stack / upvalues / constants"
+DeepSubtitle.Text = "caller context > stack / frames / upvalues / locals / constants"
 DeepSubtitle.TextColor3 = Color3.fromRGB(105, 112, 125)
 DeepSubtitle.TextSize = 12
 DeepSubtitle.TextXAlignment = Enum.TextXAlignment.Left
@@ -2029,14 +2343,18 @@ DeepPillsFrame.BackgroundTransparency = 1
 DeepPillsFrame.Position = UDim2.new(0, 14, 0, 56)
 DeepPillsFrame.Size = UDim2.new(0, 525, 0, 24)
 DeepPillsFrame.ZIndex = 36
+-- [DEEP-FRAMES]/[DEEP-LOCALS] row pill ditata ulang agar 7 pill muat di
+-- lebar 525px (label dipadatkan + gap 4px; total 510px).
 local pillDefs = {
-	{ obj = DeepPillStack, label = "STACK", off = 0, w = 80 },
-	{ obj = DeepPillUps, label = "UPVALUES", off = 86, w = 100 },
-	{ obj = DeepPillCons, label = "CONSTANTS", off = 192, w = 110 },
-	{ obj = DeepPillInfo, label = "INFO", off = 308, w = 70 },
+	{ obj = DeepPillStack, label = "STACK", off = 0, w = 56 },
+	{ obj = DeepPillFrames, label = "FRAMES", off = 60, w = 62 },
+	{ obj = DeepPillUps, label = "UPVALUES", off = 126, w = 84 },
+	{ obj = DeepPillCons, label = "CONSTANTS", off = 214, w = 92 },
+	{ obj = DeepPillInfo, label = "INFO", off = 310, w = 50 },
+	{ obj = DeepPillLocals, label = "LOCALS", off = 364, w = 64 },
 	-- [PATCH KRITIK D2] ClosureSpy jujur: pill CLOSURE menampilkan ringkasan
 	-- closure caller (upv + cons + proto count bila getprotos tersedia).
-	{ obj = DeepPillClosure, label = "CLOSURE", off = 384, w = 90 }
+	{ obj = DeepPillClosure, label = "CLOSURE", off = 432, w = 78 }
 }
 for _, p in pillDefs do
 	local btn = p.obj
@@ -2113,6 +2431,8 @@ return {
 	DeepBtn = DeepBtn,
 	DeepClose = DeepClose,
 	DeepPillStack = DeepPillStack,
+	DeepPillFrames = DeepPillFrames,
+	DeepPillLocals = DeepPillLocals,
 	DeepPillUps = DeepPillUps,
 	DeepPillCons = DeepPillCons,
 	DeepPillInfo = DeepPillInfo,
@@ -2308,6 +2628,16 @@ local function isArray(tbl)
 end;
 local function serializeValue(v, depth)
 	depth = depth or 0;
+	-- [DEEP-SER] hard cap kedalaman: tabel bersarang dalam tidak lagi
+	-- membuat rekursi tanpa batas.
+	if depth > 16 then
+		return "--[[max depth]]";
+	end
+	-- [DEEP-SER] reset penanda cycle di entry level-0 — self-healing bila
+	-- serialisasi sebelumnya error di tengah jalur (marker tertinggal).
+	if depth == 0 then
+		tstate.__serSeen = nil
+	end
 	local t = typeof(v);
 	if t == "Instance" then
 		return GetFullPathOfAnInstance(v);
@@ -2334,14 +2664,31 @@ local function serializeValue(v, depth)
 	elseif type(v) == "number" or type(v) == "boolean" then
 		return tostring(v);
 	elseif type(v) == "table" then
-		return convertTableToString(v, depth);
+		-- [DEEP-SER] cycle-safe: a.b = a tidak lagi infinite-recurse.
+		-- Penanda DFS di jalur aktif (weak-key, tidak menahan GC), dilepas
+		-- setelah subtree selesai.
+		tstate.__serSeen = tstate.__serSeen or setmetatable({}, { __mode = "k" });
+		if tstate.__serSeen[v] then
+			return "--[[cycle: " .. tostring(v) .. "]]";
+		end
+		tstate.__serSeen[v] = true;
+		-- [DEEP-SER] metatable-aware: tabel dengan __tostring ditandai
+		-- (identitas tidak hilang diam-diam).
+		local serMt = getmetatable(v);
+		local mtMarker = (type(serMt) == "table" and type(rawget(serMt, "__tostring")) == "function")
+			and "--[[mt: __tostring]] " or "";
+		local serOut = tstate.convertTableToString(v, depth);
+		tstate.__serSeen[v] = nil;
+		return mtMarker .. serOut;
 	elseif type(v) == "userdata" then
 		return "(" .. tostring(v) .. ")";
 	else
 		return tostring(v);
 	end;
 end;
-function convertTableToString(tbl, depth)
+-- [FIX-GLOB] convertTableToString kini field tstate — tidak lagi menulis
+-- ke global env (main chunk tepat di limit 200 local Luau, tanpa local baru).
+tstate.convertTableToString = function(tbl, depth)
 	depth = depth or 0;
 	local indent = string.rep("\t", depth);
 	if type(tbl) ~= "table" then
@@ -2392,6 +2739,17 @@ local function argMatchesRule(value, rule)
 		local ok, ser = pcall(serializeValue, value, 0)
 		if ok and rule.values[ser] then
 			return true
+		end
+	end
+	-- [DEEP-COND] substring rule: nilai berbentuk /teks/ (slash pembuka &
+	-- penutup) mencocokkan string arg yang MENGANDUNG teks (plain find).
+	-- Disimpan di rule.substrings — terpisah dari rule.values agar tidak
+	-- tertukar dengan exact-match yang bentuknya terserialisasi (berkutip).
+	if rule.substrings and type(value) == "string" then
+		for needle in pairs(rule.substrings) do
+			if type(needle) == "string" and needle ~= "" and value:find(needle, 1, true) then
+				return true
+			end
 		end
 	end
 	return false
@@ -2689,7 +3047,7 @@ local function attachClientLogger(re)
 	clientEventConns[re] = re.OnClientEvent:Connect(function(...)
 		if logClientEvents and not table.find(BlockList, re) and not table.find(IgnoreList, re) then
 			local args = table.pack(...)
-			addToList(true, re, args, nil, "OnClientEvent")
+			tstate.addToList(true, re, args, nil, "OnClientEvent")
 		end
 	end)
 	table.insert(connections, clientEventConns[re])
@@ -2715,10 +3073,10 @@ local function wrapOnClientInvokeCallback(rf, callback)
 		end)
 		invoking = false
 		if not ok then
-			addToList(false, rf, args, { results }, "OnClientInvoke")
+			tstate.addToList(false, rf, args, { results }, "OnClientInvoke")
 			error(results)
 		end
-		addToList(false, rf, args, results, "OnClientInvoke")
+		tstate.addToList(false, rf, args, results, "OnClientInvoke")
 		return table.unpack(results, 1, results.n or #results)
 	end
 end
@@ -3081,6 +3439,19 @@ Clear.MouseButton1Click:Connect(function()
 			v:Disconnect();
 		end);
 	end;
+	-- [FIX-CLR] reset TABEL connections dulu, lalu re-attach logger incoming
+	-- bila aktif. Sebelumnya guard clientEventConns[re] / descAddedConn
+	-- mencegah pemasangan ulang: logging OnClientEvent mati diam-diam
+	-- setelah Clear padahal toggle UI masih "ON".
+	connections = {};
+	if logClientEvents then
+		for re in pairs(clientEventConns) do
+			clientEventConns[re] = nil;
+		end
+		descAddedConn = nil;
+		descAddedInvokeConn = nil;
+		enableIncomingHooks();
+	end
 	buttonOffset = -25;
 	scrollSizeOffset = 287; -- [PATCH TS-6] was 0 → canvas menyusut ke ~35px setelah clear saat >8 remote
 	remotes = {};
@@ -3092,11 +3463,18 @@ Clear.MouseButton1Click:Connect(function()
 	BlockList = {};
 	argBlockRules = {};
 	argIgnoreRules = {};
-	tstate.deepCapture = tstate.deepCapture;
+	tstate.visDeepBadges = nil;
 	tstate.namecallLoggingRequired = tstate.directColonSupported ~= true;
+	-- [FIX-CLR] reset seleksi + hentikan spam — selaras dengan bridge.clear()
+	lookingAt = nil;
+	lookingAtArgs = nil;
+	lookingAtButton = nil;
+	callLocked = false;
+	tstate.visLookingAtCallIdx = nil;
+	CallsScroll.Visible = false;
+	tstate.spamRemote.setEnabled(false);
 	refreshBlockNamecall();
 	unstacked = {};
-	connections = {};
 	syncArchelonStateCollections();
 	RemoteScrollFrame.CanvasSize = UDim2.new(0, 0, 0, 287);
 	ButtonEffect(Clear, "Cleared!");
@@ -3151,10 +3529,17 @@ local function refreshConditionsList()
 			if rules and rules[idx] then
 				if kind == "type" then
 					rules[idx].types[label] = nil
+				elseif kind == "subs" then
+					-- [DEEP-COND] hapus rule substring
+					if rules[idx].substrings then
+						rules[idx].substrings[label] = nil
+					end
 				else
 					rules[idx].values[label] = nil
 				end
-				if not next(rules[idx].types) and not next(rules[idx].values) then
+				-- [DEEP-COND] rule juga dianggap kosong bila substrings kosong
+				if not next(rules[idx].types) and not next(rules[idx].values)
+					and not next(rules[idx].substrings or {}) then
 					rules[idx] = nil
 				end
 				if not next(rules) then
@@ -3170,6 +3555,8 @@ local function refreshConditionsList()
 		for idx, rule in bRules do
 			for t in rule.types do addRow("Block", idx, "type", t) end
 			for v in rule.values do addRow("Block", idx, "value", v) end
+			-- [DEEP-COND] tampilkan rule substring sebagai /teks/
+			for s in rule.substrings or {} do addRow("Block", idx, "subs", "/" .. s .. "/") end
 		end
 	end
 	local iRules = argIgnoreRules[remote]
@@ -3177,6 +3564,8 @@ local function refreshConditionsList()
 		for idx, rule in iRules do
 			for t in rule.types do addRow("Ignore", idx, "type", t) end
 			for v in rule.values do addRow("Ignore", idx, "value", v) end
+			-- [DEEP-COND] tampilkan rule substring sebagai /teks/
+			for s in rule.substrings or {} do addRow("Ignore", idx, "subs", "/" .. s .. "/") end
 		end
 	end
 	CondListScroll.CanvasSize = UDim2.new(0, 0, 0, offset)
@@ -3242,6 +3631,20 @@ CondAddBtn.MouseButton1Click:Connect(function()
 			ButtonEffect(CondAddBtn, "Bad value")
 			return
 		end
+		-- [DEEP-COND] /teks/ = rule substring (contains-match, plain find),
+		-- disimpan di rule.substrings — BUKAN exact-match serialized values.
+		if #raw > 2 and raw:sub(1, 1) == "/" and raw:sub(-1) == "/" then
+			local needle = raw:sub(2, -2)
+			if needle == "" then
+				ButtonEffect(CondAddBtn, "Bad value")
+				return
+			end
+			rule.substrings = rule.substrings or {}
+			rule.substrings[needle] = true
+			ButtonEffect(CondAddBtn, "Added")
+			refreshConditionsList()
+			return
+		end
 		local loader = loadstring or load
 		-- compile THEN call: loadstring/load returns a function, not the value
 		local compiled = loader and loader("return " .. raw)
@@ -3289,6 +3692,8 @@ local DeepStatus = Deep.DeepStatus
 local DeepBtn = Deep.DeepBtn
 local DeepClose = Deep.DeepClose
 local DeepPillStack = Deep.DeepPillStack
+local DeepPillFrames = Deep.DeepPillFrames
+local DeepPillLocals = Deep.DeepPillLocals
 local DeepPillUps = Deep.DeepPillUps
 local DeepPillCons = Deep.DeepPillCons
 local DeepPillInfo = Deep.DeepPillInfo
@@ -3320,6 +3725,8 @@ end
 local function deepSetPill(mode)
 	deepPillMode = mode
 	DeepPillStack.TextColor3 = (mode == "STACK") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
+	DeepPillFrames.TextColor3 = (mode == "FRAMES") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
+	DeepPillLocals.TextColor3 = (mode == "LOCALS") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 	DeepPillUps.TextColor3 = (mode == "UPVALUES") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 	DeepPillClosure.TextColor3 = (mode == "CLOSURE") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
 	DeepPillCons.TextColor3 = (mode == "CONSTANTS") and Color3.fromRGB(0, 209, 178) or Color3.fromRGB(139, 148, 158)
@@ -3351,7 +3758,8 @@ local function refreshDeepPanel()
 	if deepPillMode == "INFO" then
 		deepRow(DeepListScroll, n, nil, string.format('<font color="#00D1B2">%s</font> @ %s:%d', deepEscape(ctx.name), deepEscape(ctx.source), ctx.line or -1))
 		n = n + 22
-		deepRow(DeepListScroll, n, "upvalues: " .. tostring(ctx.upvalues and #ctx.upvalues or 0) .. "   constants: " .. tostring(ctx.constants and #ctx.constants or 0))
+		-- [DEEP-FRAMES]/[DEEP-LOCALS] hitungan locals & frames ikut tampil
+		deepRow(DeepListScroll, n, "upvalues: " .. tostring(ctx.upvalues and #ctx.upvalues or 0) .. "   constants: " .. tostring(ctx.constants and #ctx.constants or 0) .. "   locals: " .. tostring(ctx.locals and #ctx.locals or 0) .. "   frames: " .. tostring(ctx.frames and #ctx.frames or 0))
 		n = n + 22
 		deepRow(DeepListScroll, n, ctx.stack and ("stack captured (" .. #ctx.stack .. " chars)") or "stack unavailable")
 		n = n + 22
@@ -3365,6 +3773,48 @@ local function refreshDeepPanel()
 				n = n + 19
 				break
 			end
+		end
+	elseif deepPillMode == "FRAMES" then
+		-- [DEEP-FRAMES] render frame-by-frame (name @ source:line)
+		if ctx.frames and #ctx.frames > 0 then
+			for i, fr in ipairs(ctx.frames) do
+				deepRow(DeepListScroll, n, nil, string.format('<font color="#00D1B2">[%d]</font> %s @ %s:%d', i, deepEscape(fr.name), deepEscape(fr.source), fr.line or -1))
+				n = n + 19
+				if n > 600 then
+					deepRow(DeepListScroll, n, "// ... truncated")
+					n = n + 19
+					break
+				end
+			end
+		else
+			deepRow(DeepListScroll, n, "// no structured frames (debug.info unavailable?)")
+			n = n + 22
+		end
+	elseif deepPillMode == "LOCALS" then
+		-- [DEEP-LOCALS] render locals frame caller (name = serialized value)
+		if ctx.locals and #ctx.locals > 0 then
+			for i, loc in ipairs(ctx.locals) do
+				local vser = select(2, pcall(serializeValue, loc.value, 0))
+				if not vser or vser == "" then
+					vser = tostring(loc.value)
+				end
+				if #vser > 90 then
+					vser = vser:sub(1, 87) .. "..."
+				end
+				deepRow(DeepListScroll, n, nil, string.format('<font color="#00D1B2">[%d]</font> <font color="#8B94A0">%s</font> = %s', i, deepEscape(loc.name), deepEscape(vser)))
+				n = n + 19
+				if n > 600 then
+					deepRow(DeepListScroll, n, "// ... truncated")
+					n = n + 19
+					break
+				end
+			end
+		elseif ctx.localsState == "unavailable" then
+			deepRow(DeepListScroll, n, "// locals unavailable (debug.getlocal / getlocals not present)")
+			n = n + 22
+		else
+			deepRow(DeepListScroll, n, "// no locals captured in caller frame")
+			n = n + 22
 		end
 	elseif deepPillMode == "UPVALUES" then
 		if ctx.upvalues and #ctx.upvalues > 0 then
@@ -3437,7 +3887,7 @@ local function refreshDeepPanel()
 		end
 	end
 	DeepListScroll.CanvasSize = UDim2.new(0, 0, 0, n + 12)
-	DeepStatus.Text = string.format("call #%s | ctx: %s  |  %d upv  %d cons", tostring(tstate.visLookingAtCallIdx or "last"), tostring(ctx.status or (ctx.ok and "OK" or "FAIL")), ctx.upvalues and #ctx.upvalues or 0, ctx.constants and #ctx.constants or 0)
+	DeepStatus.Text = string.format("call #%s | ctx: %s  |  %d upv  %d cons  %d loc", tostring(tstate.visLookingAtCallIdx or "last"), tostring(ctx.status or (ctx.ok and "OK" or "FAIL")), ctx.upvalues and #ctx.upvalues or 0, ctx.constants and #ctx.constants or 0, ctx.locals and #ctx.locals or 0)
 end
 DeepBtn.MouseButton1Click:Connect(function()
 	if not lookingAt then
@@ -3456,6 +3906,14 @@ DeepClose.MouseButton1Click:Connect(function()
 end)
 DeepPillStack.MouseButton1Click:Connect(function()
 	deepSetPill("STACK")
+	refreshDeepPanel()
+end)
+DeepPillFrames.MouseButton1Click:Connect(function()
+	deepSetPill("FRAMES")
+	refreshDeepPanel()
+end)
+DeepPillLocals.MouseButton1Click:Connect(function()
+	deepSetPill("LOCALS")
 	refreshDeepPanel()
 end)
 DeepPillUps.MouseButton1Click:Connect(function()
@@ -3505,7 +3963,13 @@ local function showCallsForRemote(remote, idx, button)
 		btn.Parent = CallsScroll
 		btn.Visible = true
 		btn.Position = UDim2.new(0, 10, 0, offset)
-		btn.Text = ("Call #%d [%s]"):format(i, callTypeLabel(data))
+		-- [DEEP-ERRPATH] tandai call yang hasilnya error di label tombol
+		local errMark = ""
+		if data.results and data.results.n == 1 and type(data.results[1]) == "string"
+			and data.results[1]:sub(1, 10) == "--[[error" then
+			errMark = " (error)"
+		end
+		btn.Text = ("Call #%d [%s]%s"):format(i, callTypeLabel(data), errMark)
 		-- [PATCH VIS-D2] tombol Replay (via bridge MCP) di tiap baris call
 		local rp = Instance.new("TextButton")
 		rp.Name = "ReplayBtn"
@@ -3622,7 +4086,11 @@ local function FindRemote(remote, args)
 	return foundIndex;
 end;
 -- [PATCH 3 lanjutan + PATCH 5a] addToList: getcallingscript aman + attribute index
-function addToList(event, remote, argsPack, results, callType)
+-- [FIX-GLOB] addToList kini field tstate — bukan global env. Main chunk
+-- sudah TEPAT di limit 200 local Luau, jadi tidak memakai local baru.
+-- [FIX-ID] body dibungkus pcall: error di tengah body tidak lagi membocorkan
+-- thread identity 7 — restore dijalankan SEBELUM error di-raise ulang.
+tstate.addToList = function(event, remote, argsPack, results, callType)
 	local get_identity = syn and syn.get_thread_identity or getidentity or getthreadidentity or function()
 		return 2
 	end
@@ -3630,8 +4098,8 @@ function addToList(event, remote, argsPack, results, callType)
 	end
 	local currentId = get_identity()
 	set_identity(7)
+	local okBody, errBody = pcall(function()
 	if not remote then
-		set_identity(currentId)
 		return
 	end
 	local args = {}
@@ -3640,6 +4108,12 @@ function addToList(event, remote, argsPack, results, callType)
 		args.n = n
 		for i = 1, n do
 			args[i] = argsPack[i]
+		end
+		-- [FIX U1-DEEPPIPE #1] deep ctx HARUS disalin eksplisit dari sumber:
+		-- loop di atas hanya menyalin indeks 1..n, sehingga `args.deep`
+		-- (set oleh hook) sebelumnya hilang sebelum masuk log.
+		if type(argsPack.deep) == "table" then
+			args.deep = argsPack.deep
 		end
 	end
 	local isClientEvent = event and results == nil
@@ -3652,7 +4126,9 @@ function addToList(event, remote, argsPack, results, callType)
 		remoteButtons[newIdx] = rButton.Number
 		remoteArgs[newIdx] = args
 		local scriptRef = nil
-		if isSynapse() and type(getcallingscript) == "function" then
+		-- [FIX U2-CAPS #6] getcallingscript diperiksa lewat kapabilitasnya
+		-- sendiri — ketersediaan decompile TIDAK menjadi syarat.
+		if tstate.capabilities and tstate.capabilities.callingScript then
 			local okScript, s = pcall(getcallingscript)
 			if okScript then scriptRef = s end
 		end
@@ -3682,7 +4158,18 @@ function addToList(event, remote, argsPack, results, callType)
 				db.TextSize = 14
 				db.Parent = rButton
 			end
-			db.Visible = (deepCapture == true)
+			-- [FIX U1-DEEPPIPE #12] badge D hanya bila call terakhir
+			-- remote ini benar-benar punya deep ctx (ok), bukan sekadar
+			-- deepCapture aktif.
+			do
+				local lg = remoteLogs[newIdx]
+				local lastCtx = lg and lg[#lg] and lg[#lg].deep or nil
+				db.Visible = (type(lastCtx) == "table" and lastCtx.fullOk == true)
+			end
+			-- [FIX U3-BADGE C3] simpan referensi badge per-index: else-branch
+			-- tidak perlu bergantung pada Parent-chain Number→rButton.
+			tstate.visDeepBadges = tstate.visDeepBadges or {}
+			tstate.visDeepBadges[newIdx] = db
 		end
 		if not event then
 			rButton.RemoteIcon.Image = functionImage
@@ -3701,6 +4188,24 @@ function addToList(event, remote, argsPack, results, callType)
 		end
 		table.insert(list, { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep })
 		remoteButtons[i].Text = tostring(#list)
+		-- [FIX U3-BADGE C] badge D di-refresh dari call TERBARU remote ini
+		-- (remote yang sudah terdaftar): indikator tidak lagi tertinggal
+		-- saat capture berhasil/gagal pada call berikutnya.
+		do
+			-- [FIX U3-BADGE C2/C3] refresh badge: preferensi referensi
+			-- tersimpan tstate.visDeepBadges[i] (tidak bergantung Parent-chain
+			-- Number→rButton); fallback Parent-chain bila belum ada.
+			local db = (tstate.visDeepBadges and tstate.visDeepBadges[i]) or nil
+			if not db then
+				local btnRow = remoteButtons[i]
+				local btnHost = (typeof(btnRow) == "Instance") and btnRow.Parent or nil
+				db = btnHost and btnHost:FindFirstChild("DeepBadge") or nil
+			end
+			if db then
+				local lastCtx = list[#list] and list[#list].deep or nil
+				db.Visible = (type(lastCtx) == "table" and lastCtx.fullOk == true)
+			end
+		end
 		local numberTextsize = MeasureText(remoteButtons[i].Text, remoteButtons[i].TextSize, remoteButtons[i].Font)
 		if remoteButtons[i].Parent then
 			remoteButtons[i].Parent.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
@@ -3718,7 +4223,11 @@ function addToList(event, remote, argsPack, results, callType)
 			end
 		end
 	end
+	end) -- [FIX-ID] akhir body pcall
 	set_identity(currentId)
+	if not okBody then
+		error(errBody, 0)
+	end
 end
 local pathModeList = {
 	"dot",
@@ -3797,7 +4306,19 @@ Minimize.MouseButton1Click:Connect(function()
 	end;
 	RemoteScrollFrame.Visible = not RemoteScrollFrame.Visible;
 end);
-table.insert(connections, mouse.KeyDown:Connect(function(key)
+-- [FIX-KB] keybind dipindah ke tstate.infraConnections ("Clear logs"
+-- mendisconnect semua `connections` — dulu toggle GUI mati permanen
+-- setelah Clear) + jangan toggle saat fokus mengetik di TextBox.
+tstate.textboxHasFocus = function()
+	local ok, box = pcall(function()
+		return (ClonedService("UserInputService")):GetFocusedTextBox()
+	end)
+	return ok and box ~= nil
+end
+table.insert(tstate.infraConnections, mouse.KeyDown:Connect(function(key)
+	if tstate.textboxHasFocus() then
+		return
+	end
 	if key:lower() == settings.Keybind:lower() then
 		ArchelonSpyGUI.Enabled = not ArchelonSpyGUI.Enabled;
 	end;
@@ -3817,15 +4338,37 @@ if not directHookState.fireServer and hookFunction then
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return
 			end
-			local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
-			local results = table.pack(oldFireServer(self, ...))
-			if deep and deep.ok then
+			-- [FIX U3-POLICY B] SATU kebijakan seragam utk semua jalur hook:
+			-- ctx hasil USAHA capture selalu disimpan (status jujur ada di
+			-- dalamnya, termasuk FAIL); beda dari 'tidak ada data Deep Trace'
+			-- (args.deep == nil, karena deepCapture off). Konsisten dgn
+			-- installNamecall.
+			local deep
+			if deepCapture then
+				local okD, d = pcall(captureDeepContext)
+				if okD and type(d) == "table" then
+					deep = d
+				end
+			end
+			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
+			-- installNamecall) — hasil error ditandai --[[error]].
+			local packed = table.pack(pcall(oldFireServer, self, ...))
+			local results
+			if packed[1] then
+				results = table.pack(table.unpack(packed, 2, packed.n))
+			else
+				results = table.pack("--[[error]] " .. tostring(packed[2]))
+			end
+			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
 				task.spawn(function()
 					pcall(tstate.handler, self, "fireserver", args, results)
 				end)
+			end
+			if not packed[1] then
+				error(packed[2], 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -3849,15 +4392,33 @@ if not directHookState.unreliableFireServer and hookFunction and type(baseUnreli
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return
 			end
-			local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
-			local results = table.pack(oldUnreliableFireServer(self, ...))
-			if deep and deep.ok then
+			-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
+			local deep
+			if deepCapture then
+				local okD, d = pcall(captureDeepContext)
+				if okD and type(d) == "table" then
+					deep = d
+				end
+			end
+			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
+			-- installNamecall) — hasil error ditandai --[[error]].
+			local packed = table.pack(pcall(oldUnreliableFireServer, self, ...))
+			local results
+			if packed[1] then
+				results = table.pack(table.unpack(packed, 2, packed.n))
+			else
+				results = table.pack("--[[error]] " .. tostring(packed[2]))
+			end
+			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
 				task.spawn(function()
 					pcall(tstate.handler, self, "fireserver", args, results)
 				end)
+			end
+			if not packed[1] then
+				error(packed[2], 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -3881,15 +4442,33 @@ if not directHookState.invokeServer and hookFunction then
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return nil
 			end
-			local deep = deepCapture and select(2, pcall(captureDeepContext)) or nil
-			local results = table.pack(oldInvokeServer(self, ...))
-			if deep and deep.ok then
+			-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
+			local deep
+			if deepCapture then
+				local okD, d = pcall(captureDeepContext)
+				if okD and type(d) == "table" then
+					deep = d
+				end
+			end
+			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
+			-- installNamecall) — hasil error ditandai --[[error]].
+			local packed = table.pack(pcall(oldInvokeServer, self, ...))
+			local results
+			if packed[1] then
+				results = table.pack(table.unpack(packed, 2, packed.n))
+			else
+				results = table.pack("--[[error]] " .. tostring(packed[2]))
+			end
+			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
 				task.spawn(function()
 					pcall(tstate.handler, self, "invokeserver", args, results)
 				end)
+			end
+			if not packed[1] then
+				error(packed[2], 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -3906,12 +4485,12 @@ tstate.handler = function(self, method, args, results)
 	if method == "fireserver" and isRemoteEvent(self) then
 		if not table.find(BlockList, self) and not table.find(IgnoreList, self)
 			and not remoteMatchesArgRule(self, args, argIgnoreRules) then
-			addToList(true, self, args, results, "FireServer")
+			tstate.addToList(true, self, args, results, "FireServer")
 		end
 	elseif method == "invokeserver" and isA(self, "RemoteFunction") then
 		if not table.find(BlockList, self) and not table.find(IgnoreList, self)
 			and not remoteMatchesArgRule(self, args, argIgnoreRules) then
-			addToList(false, self, args, results, "InvokeServer")
+			tstate.addToList(false, self, args, results, "InvokeServer")
 		end
 	end
 end
@@ -4160,7 +4739,9 @@ local function installArchelonSpyMCP()
 		local firstNameMatch = nil
 		local firstNameIndex = nil
 		for index, remote in remotes do
-			if remote and remote.Parent ~= nil or remote then
+			-- [FIX-COND] kondisi lama `remote and remote.Parent ~= nil or remote`
+			-- selalu truthy selama remote ada — cek Parent tidak berefek apa pun.
+			if remote then
 				local path = safePath(remote)
 				local debugId = safeDebugId(remote)
 				if path == ref or debugId == ref then
@@ -4287,10 +4868,34 @@ local function installArchelonSpyMCP()
 				else
 					text = buildArgsTable(args) .. "firesignal(" .. evtPath .. ", unpack(args, 1, args.n or #args))"
 				end
+			elseif callType == "Bindable:Fire" then
+				-- [FIX U2-CODE #7] BindableEvent:Fire = pemanggilan LOKAL —
+				-- konsisten dgn preview lokal updateCodeDisplay (bukan :FireServer).
+				local call = ":Fire"
+				if n == 0 then
+					text = path .. call .. "()"
+				else
+					text = buildArgsTable(args) .. path .. call .. "(unpack(args, 1, args.n or #args))"
+				end
+			elseif callType == "Bindable:Invoke" then
+				-- [FIX U2-CODE #7] BindableFunction:Invoke = LOKAL + sinkron,
+				-- hasil dibinding ke variabel — konsisten preview lokal.
+				local call = ":Invoke"
+				if n == 0 then
+					text = "local ret = " .. path .. call .. "()\n-- ret: hasil Invoke (sinkron)"
+				else
+					text = buildArgsTable(args) .. "local ret = " .. path .. call .. "(unpack(args, 1, args.n or #args))\n-- ret: hasil Invoke (sinkron)"
+				end
 			else
 				local call = (callType == "InvokeServer" and ":InvokeServer") or ":FireServer"
 				if callType == nil and isA(remote, "RemoteFunction") then
 					call = ":InvokeServer"
+				end
+				if callType == nil and isA(remote, "BindableEvent") then
+					call = ":Fire"
+				end
+				if callType == nil and isA(remote, "BindableFunction") then
+					call = ":Invoke"
 				end
 				if n == 0 then
 					text = path .. call .. "()"
@@ -4686,7 +5291,7 @@ local function installArchelonSpyMCP()
 		BlockList = {}
 		argBlockRules = {}
 		argIgnoreRules = {}
-		tstate.deepCapture = tstate.deepCapture
+		tstate.visDeepBadges = nil
 		tstate.namecallLoggingRequired = tstate.directColonSupported ~= true
 		refreshBlockNamecall()
 		unstacked = {}
@@ -4795,9 +5400,21 @@ tstate.cleanup = function()
 	end
 	-- [PATCH INTG D] pulihkan hook Bindable sebelum GUI dihancurkan:
 	-- tanpa ini hook lama tertinggal & pemasangan ulang gagal diam-diam.
-	tstate.visRestoreBindables()
-	tstate.spamRemote.disconnect()
+	-- [FIX U3-RESTORE E] guard: fungsi opsional bisa tidak ada (partial
+	-- load / versi beda) — cleanup tetap lanjut tanpa error.
+	if type(tstate.visRestoreBindables) == "function" then
+		pcall(tstate.visRestoreBindables)
+	end
+	if tstate.spamRemote and type(tstate.spamRemote.disconnect) == "function" then
+		pcall(tstate.spamRemote.disconnect)
+	end
 	for _, c in connections do
+		pcall(function()
+			c:Disconnect()
+		end)
+	end
+	-- [FIX-CLR] koneksi infrastruktur (keybind) ikut dilepas saat cleanup
+	for _, c in tstate.infraConnections or {} do
 		pcall(function()
 			c:Disconnect()
 		end)
@@ -5060,9 +5677,20 @@ if not tstate.visBindFireHooked then
 		if tstate.enabled and typeof(self) == "Instance"
 			and self:IsA("BindableEvent") and tstate.bindableScan and not safeCheckCaller() then
 			local args = table.pack(...)
-			local results = table.pack(oldFireB(self, ...))
+			-- [DEEP-ERRPATH] log juga jalur error lalu rethrow (lihat
+			-- installNamecall).
+			local packed = table.pack(pcall(oldFireB, self, ...))
+			local results
+			if packed[1] then
+				results = table.pack(table.unpack(packed, 2, packed.n))
+			else
+				results = table.pack("--[[error]] " .. tostring(packed[2]))
+			end
 			if tstate.visBindableHandler then
 				tstate.visBindableHandler(self, "fire", args, results)
+			end
+			if not packed[1] then
+				error(packed[2], 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -5073,6 +5701,8 @@ if not tstate.visBindFireHooked then
 		oldFireB = prevF
 		tstate.oldBindableFire = tstate.oldBindableFire or prevF
 		tstate.visBindFireHooked = true
+		-- [FIX U3-RESTORE E] simpan hook yg terpasang utk verifikasi restore.
+		tstate.visBindableFireHook = hookedFire
 	end
 end
 if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
@@ -5080,9 +5710,20 @@ if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
 		if tstate.enabled and typeof(self) == "Instance"
 			and self:IsA("BindableFunction") and tstate.bindableScan and not safeCheckCaller() then
 			local args = table.pack(...)
-			local results = table.pack(oldInvokeB(self, ...))
+			-- [DEEP-ERRPATH] log juga jalur error lalu rethrow (lihat
+			-- installNamecall).
+			local packed = table.pack(pcall(oldInvokeB, self, ...))
+			local results
+			if packed[1] then
+				results = table.pack(table.unpack(packed, 2, packed.n))
+			else
+				results = table.pack("--[[error]] " .. tostring(packed[2]))
+			end
 			if tstate.visBindableHandler then
 				tstate.visBindableHandler(self, "invoke", args, results)
+			end
+			if not packed[1] then
+				error(packed[2], 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -5093,6 +5734,8 @@ if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
 		oldInvokeB = prevI
 		tstate.oldBindableInvoke = tstate.oldBindableInvoke or prevI
 		tstate.visBindInvokeHooked = true
+		-- [FIX U3-RESTORE E] simpan hook yg terpasang utk verifikasi restore.
+		tstate.visBindableInvokeHook = hookedInvoke
 	end
 end
 -- flag lama dipertahankan sebagai derived (compat): true hanya bila
@@ -5103,33 +5746,88 @@ end
 -- [PATCH INTG D] pemulihan hook Bindable yang bersih: dipanggil dari
 -- tstate.cleanup() — pulihkan Fire & Invoke satu per satu, reset flag.
 tstate.visRestoreBindables = function()
+-- [FIX U4-RESTORE] verifikasi pasca-restore dgn SEMANTIK BENAR:
+-- hookFunction(base, old) mengembalikan fungsi yang AKTIF sebelum call
+-- ini. Jadi:
+--   replaced == ourHook  -> hook kita sedang aktif & baru diganti old
+--                           -> RESTORED (terverifikasi: state kembali
+--                           ke persis sebelum kita memasang hook).
+--   replaced == oldRef   -> hook kita TIDAK aktif (sudah pulih / tak
+--                           pernah terpasang) -> already-restored,
+--                           flag direset (tidak ada hook kita aktif).
+--   ourHook == nil       -> tidak ada referensi hook tersimpan -> tidak
+--                           bisa verifikasi rantai -> UNVERIFIED, flag
+--                           & referensi DIPERTAHANKAN.
+--   replaced lain        -> fungsi tak terduga di posisi hook (rantai /
+--                           interferensi pihak ketiga) -> UNVERIFIED,
+--                           flag & referensi DIPERTAHANKAN.
+-- (Sebelumnya logika TERBALIK: replaced==ourHook diberi label "still
+-- active", dan ourHook==nil membuat kondisi false -> false-positive
+-- "restored".)
 local _bb = tstate.visBindables
 if not _bb then return end
-if tstate.visBindFireHooked and tstate.oldBindableFire and type(hookFunction) == "function" then
-	pcall(function()
-		hookFunction(_bb.baseFire, tstate.oldBindableFire)
-	end)
+local fireRestored, invokeRestored = false, false
+local fireStatus, invokeStatus = "not hooked", "not hooked"
+local function doRestore(hookedFlag, oldRef, baseFn, ourHook)
+	-- returns: status, confirmed (confirmed=true -> reset flag & referensi)
+	if not hookedFlag then
+		return "not hooked", true
+	end
+	if type(oldRef) ~= "function" or type(baseFn) ~= "function" or type(hookFunction) ~= "function" then
+		return "restore failed (missing reference/API)", false
+	end
+	local okR, replaced = pcall(hookFunction, baseFn, oldRef)
+	if not okR or type(replaced) ~= "function" then
+		return "restore failed (no return value)", false
+	end
+	if ourHook == nil then
+		-- tidak ada referensi hook tersimpan -> tidak bisa verifikasi
+		return "unverified (no hook reference saved)", false
+	end
+	if replaced == ourHook then
+		-- hook kita sedang aktif & baru diganti old -> terverifikasi
+		return "restored (verified)", true
+	end
+	if replaced == oldRef then
+		-- hook kita TIDAK aktif (sudah pulih / tak pernah terpasang)
+		return "already restored (hook not active)", true
+	end
+	-- fungsi tak terduga di posisi hook (rantai / interferensi)
+	return "unverified (unexpected function in place)", false
 end
-if tstate.visBindInvokeHooked and tstate.oldBindableInvoke and type(hookFunction) == "function" then
-	pcall(function()
-		hookFunction(_bb.baseInvoke, tstate.oldBindableInvoke)
-	end)
+local fs, fc = doRestore(tstate.visBindFireHooked, tstate.oldBindableFire, _bb.baseFire, tstate.visBindableFireHook)
+fireStatus = fs
+if fc then
+	tstate.visBindFireHooked = false
+	tstate.oldBindableFire = nil
+	tstate.visBindableFireHook = nil
+	fireRestored = true
 end
-tstate.visBindFireHooked = false
-tstate.visBindInvokeHooked = false
-tstate.visBindableHooked = false
-tstate.oldBindableFire = nil
-tstate.oldBindableInvoke = nil
+local is, ic = doRestore(tstate.visBindInvokeHooked, tstate.oldBindableInvoke, _bb.baseInvoke, tstate.visBindableInvokeHook)
+invokeStatus = is
+if ic then
+	tstate.visBindInvokeHooked = false
+	tstate.oldBindableInvoke = nil
+	tstate.visBindableInvokeHook = nil
+	invokeRestored = true
+end
+if fireRestored and invokeRestored then
+	tstate.visBindableHooked = false
+end
+tstate.visBindableRestoreReport = {
+	fire = fireStatus,
+	invoke = invokeStatus,
+}
 end
 
 tstate.visBindableHandler = function(self, method, args, results)
 	if method == "fire" and self:IsA("BindableEvent") then
 		if not table.find(IgnoreList, self) then
-			addToList(true, self, args, results, "Bindable:Fire")
+			tstate.addToList(true, self, args, results, "Bindable:Fire")
 		end
 	elseif method == "invoke" and self:IsA("BindableFunction") then
 		if not table.find(IgnoreList, self) then
-			addToList(false, self, args, results, "Bindable:Invoke")
+			tstate.addToList(false, self, args, results, "Bindable:Invoke")
 		end
 	end
 end
@@ -5300,6 +5998,40 @@ end
 local ScriptScan = tstate.visBuildScriptScan()
 tstate.visScriptScan = ScriptScan
 
+-- ============================================================
+-- [FIX-WIRE] tombol fitur (Script Scanner / Closure Spy) dibuat SEBELUM
+-- wiring-nya: sebelumnya visWireScriptScan()/visWireClosureSpy() mencari
+-- tombol yang BARU dibuat setelahnya — guard `if not btn then return end`
+-- membuat kedua fitur mati senyap (panel ada, klik tidak berfungsi).
+-- ============================================================
+tstate.visBuildFeatBtns = function()
+local scanBtn = Instance.new("TextButton")
+scanBtn.Name = "ScriptScanBtn"
+scanBtn.Parent = InfoButtonsScroll
+scanBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+scanBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
+scanBtn.Position = UDim2.new(0, 10, 0, 286)
+scanBtn.Size = UDim2.new(0, 248, 0, 22)
+scanBtn.ZIndex = 15
+scanBtn.Font = Enum.Font.SourceSans
+scanBtn.Text = "Script Scanner"
+scanBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
+scanBtn.TextSize = 14
+local spyBtn = Instance.new("TextButton")
+spyBtn.Name = "ClosureBtn"
+spyBtn.Parent = InfoButtonsScroll
+spyBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
+spyBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
+spyBtn.Position = UDim2.new(0, 267, 0, 286)
+spyBtn.Size = UDim2.new(0, 248, 0, 22)
+spyBtn.ZIndex = 15
+spyBtn.Font = Enum.Font.SourceSans
+spyBtn.Text = "Closure Spy"
+spyBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
+spyBtn.TextSize = 14
+end
+tstate.visBuildFeatBtns()
+
 -- [FIX DS-SCRIPTSCAN] wiring: tombol row + filter + scan logic
 tstate.visWireScriptScan = function()
 local btn = InfoButtonsScroll:FindFirstChild("ScriptScanBtn")
@@ -5344,9 +6076,11 @@ local function scanScripts(filter)
 					row.TextXAlignment = Enum.TextXAlignment.Left
 					row.Parent = list
 					row.MouseButton1Click:Connect(function()
+						-- [FIX U2-SCAN #11] jujur: kita hanya memeriksa
+						-- ketersediaan API bytecode, bukan membaca isinya.
 						status.Text = "path: " .. tostring(pOk and path or "?")
-							.. "  |  bytecode: "
-							.. (type(getscriptbytecode) == "function" and "available" or "n/a")
+							.. "  |  bytecode API: "
+							.. (type(getscriptbytecode) == "function" and "available (not inspected)" or "not available")
 					end)
 					local rc = Instance.new("UICorner")
 					rc.CornerRadius = UDim.new(0, 4)
@@ -5488,8 +6222,10 @@ local status = tstate.visClosureSpy.status
 
 local function scanClosures(filter)
 	filter = tostring(filter or ""):lower()
+	-- [FIX U3-CLOSURE D] rescan: hapus baris closure (TextButton) DAN sisa
+	-- panel detail (TextLabel) — detail lama tidak lagi tertinggal.
 	for _, c in list:GetChildren() do
-		if c:IsA("TextButton") and c.Name == "CSRow" then
+		if (c:IsA("TextButton") or c:IsA("TextLabel")) and c.Name == "CSRow" then
 			c:Destroy()
 		end
 	end
@@ -5513,14 +6249,27 @@ local function scanClosures(filter)
 			local okI, info
 			local dbg = debug
 			local getInfo = (dbg and (dbg.info or dbg.getinfo)) or getinfo
-			if type(getInfo) == "function" then
-				okI, info = pcall(getInfo, value, "fnsl")
-				if okI and type(info) ~= "table" then
-					info = { source = info }
+			if type(getInfo) ~= "function" then
+				-- [FIX U2-CLOSURE #9] bedakan: API tidak tersedia vs gagal.
+				info = nil
+			else
+				-- [FIX U2-CLOSURE #9] debug.info Luau return TUPLE (f,n,s,l):
+				-- mapping harus f=func n=name s=source l=line — BUKAN
+				-- {source=info} (mapping lama salah semua field).
+				local a, b, c, d
+				okI, a, b, c, d = pcall(getInfo, value, "fnsl")
+				if okI then
+					if type(a) == "table" then
+						info = a
+					else
+						info = { func = a, name = b, source = c, short_src = c, currentline = d }
+					end
 				end
 			end
-			local src = (okI and info and (info.source or info.short_src)) or "?"
-			local nm = (okI and info and info.name) or "anonymous"
+			-- [FIX U3-CLOSURE D] unavailable vs failed dibedakan jelas.
+			local src = (okI and info and (info.source or info.short_src)) or (okI and "?")
+				or (type(getInfo) == "function" and "(debug API failed)" or "(debug API not available)")
+			local nm = (okI and info and type(info.name) == "string" and info.name ~= "" and info.name) or "anonymous"
 			local label = tostring(nm) .. "  @  " .. tostring(src)
 			if filter == "" or label:lower():find(filter, 1, true) then
 				local row = Instance.new("TextButton")
@@ -5538,35 +6287,129 @@ local function scanClosures(filter)
 				row.Parent = list
 				local f = value
 				row.MouseButton1Click:Connect(function()
+					-- [FIX U3-CLOSURE D] tampil DETAIL upvalue/constant + status
+					-- per-API. Pesan status TIDAK dimasukkan ke tabel data
+					-- (jumlah murni data nyata); getupvalues bulk didukung
+					-- sebagai jalur utama, debug.getupvalue loop sbg fallback.
+					local function detailRow(y, text, color)
+						local r = Instance.new("TextLabel")
+						r.Name = "CSRow"
+						r.BackgroundTransparency = 1
+						r.Position = UDim2.new(0, 4, 0, y)
+						r.Size = UDim2.new(0, 517, 0, 17)
+						r.ZIndex = 37
+						r.Font = Enum.Font.SourceSans
+						r.Text = text
+						r.TextColor3 = color or Color3.fromRGB(250, 251, 255)
+						r.TextSize = 12
+						r.TextXAlignment = Enum.TextXAlignment.Left
+						r.Parent = list
+						return 19
+					end
 					local ups = {}
+					local upvNote = nil
+					local bulkUpv = getupvalues
 					local getUpv = (dbg and dbg.getupvalue) or getupvalue
-					if type(getUpv) == "function" then
+					if type(bulkUpv) == "function" then
+						local okB, map = pcall(bulkUpv, f)
+						if okB and type(map) == "table" then
+							for k, v in pairs(map) do
+								if k ~= "env" and k ~= "_ENV" then
+									ups[#ups + 1] = tostring(k) .. " = " .. tostring(v)
+								end
+								if #ups >= 30 then
+									break
+								end
+							end
+							if #ups == 0 then
+								upvNote = "// upvalues: captured — none (empty)"
+							end
+						else
+							upvNote = "// getupvalues call failed: " .. tostring(map)
+						end
+					elseif type(getUpv) == "function" then
 						for j = 1, 60 do
 							local okU, un, uv = pcall(getUpv, f, j)
-							if okU and un then
-								ups[#ups + 1] = un .. "=" .. tostring(uv)
-							else
+							-- [FIX U4-CLOSURE] bedakan "panggilan API gagal" (not okU) dari
+							-- "tidak ada upvalue lagi" (okU & not un). Sebagian terbaca lalu
+							-- gagal -> dilaporkan sbg partial, bukan ditelan sbg empty.
+							if not okU then
+								upvNote = "// getupvalue call failed at index " .. tostring(j)
+								if #ups > 0 then
+									upvNote = upvNote .. " (partial: " .. tostring(#ups) .. " captured before failure)"
+								end
 								break
 							end
+							if not un then
+								break -- clean end: tidak ada upvalue lagi
+							end
+							ups[#ups + 1] = tostring(un) .. " = " .. tostring(uv)
 						end
+						if #ups == 0 and not upvNote then
+							upvNote = "// upvalues: captured — none (empty)"
+						end
+					else
+						upvNote = "// upvalue API not available on this executor"
 					end
 					local cons = {}
-					if type(getconstants) == "function" then
+					local consNote = nil
+					if type(getconstants) ~= "function" then
+						consNote = "// constant API not available on this executor"
+					else
 						local okC, cl = pcall(getconstants, f)
 						if okC and type(cl) == "table" then
-							for j = 1, math.min(#cl, 20) do
+							for j = 1, math.min(#cl, 30) do
 								cons[#cons + 1] = tostring(cl[j])
 							end
+							if #cons == 0 then
+								consNote = "// constants: captured — none (empty)"
+							end
+						else
+							consNote = "// getconstants call failed: " .. tostring(cl)
 						end
 					end
-					local protoCount = "n/a"
+					local protoCount = "API n/a"
 					if type(getprotos) == "function" then
 						local okP, protos = pcall(getprotos, f)
-						protoCount = okP and type(protos) == "table" and tostring(#protos) or "n/a"
+						protoCount = (okP and type(protos) == "table") and tostring(#protos) or ("failed: " .. tostring(protos))
 					end
-					status.Text = "upv: " .. tostring(#ups)
-						.. "  |  cons: " .. tostring(#cons)
-						.. "  |  protos: " .. protoCount
+					-- [FIX U3-CLOSURE D] render detail (clear baris lama dulu);
+					-- note status dirender TERPISAH dari data — jumlah data
+					-- murni hasil capture nyata.
+					for _, c2 in list:GetChildren() do
+						if (c2:IsA("TextButton") or c2:IsA("TextLabel")) and c2.Name == "CSRow" then
+							c2:Destroy()
+						end
+					end
+					local y = 4
+					y = detailRow(y, "// upvalues (" .. tostring(#ups) .. "):") + 1
+					for i2 = 1, math.min(#ups, 30) do
+						local t2 = ups[i2]
+						if #t2 > 90 then t2 = t2:sub(1, 87) .. "..." end
+						y = detailRow(y, "  [" .. i2 .. "] " .. t2)
+					end
+					if #ups > 30 then
+						y = detailRow(y, "  ... " .. tostring(#ups - 30) .. " more") + 1
+					end
+					if upvNote then
+						y = detailRow(y, upvNote, Color3.fromRGB(127, 143, 166)) + 1
+					end
+					y = detailRow(y, "// constants (" .. tostring(#cons) .. "):") + 1
+					for i2 = 1, math.min(#cons, 30) do
+						local t2 = cons[i2]
+						if #t2 > 90 then t2 = t2:sub(1, 87) .. "..." end
+						y = detailRow(y, "  [" .. i2 .. "] " .. t2)
+					end
+					if #cons > 30 then
+						y = detailRow(y, "  ... " .. tostring(#cons - 30) .. " more") + 1
+					end
+					if consNote then
+						y = detailRow(y, consNote, Color3.fromRGB(127, 143, 166)) + 1
+					end
+					y = detailRow(y, "// protos: " .. protoCount) + 1
+					list.CanvasSize = UDim2.new(0, 0, 0, math.max(y + 8, 192))
+					status.Text = "detail: " .. tostring(#ups) .. " upv, "
+						.. tostring(#cons) .. " cons — see list"
 				end)
 				local rc = Instance.new("UICorner")
 				rc.CornerRadius = UDim.new(0, 4)
@@ -5595,38 +6438,6 @@ search.FocusLost:Connect(function(enter)
 end)
 end
 tstate.visWireClosureSpy()
-
--- ============================================================
--- [FIX DS-SCRIPTSCAN] + [FIX DS-CLOSURESPY] tombol fitur row 286
--- (function-scope: tidak menambah local main-chunk)
--- ============================================================
-tstate.visBuildFeatBtns = function()
-local scanBtn = Instance.new("TextButton")
-scanBtn.Name = "ScriptScanBtn"
-scanBtn.Parent = InfoButtonsScroll
-scanBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
-scanBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
-scanBtn.Position = UDim2.new(0, 10, 0, 286)
-scanBtn.Size = UDim2.new(0, 248, 0, 22)
-scanBtn.ZIndex = 15
-scanBtn.Font = Enum.Font.SourceSans
-scanBtn.Text = "Script Scanner"
-scanBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
-scanBtn.TextSize = 14
-local spyBtn = Instance.new("TextButton")
-spyBtn.Name = "ClosureBtn"
-spyBtn.Parent = InfoButtonsScroll
-spyBtn.BackgroundColor3 = colorSettings.MainButtons.BackgroundColor
-spyBtn.BorderColor3 = colorSettings.MainButtons.BorderColor
-spyBtn.Position = UDim2.new(0, 267, 0, 286)
-spyBtn.Size = UDim2.new(0, 248, 0, 22)
-spyBtn.ZIndex = 15
-spyBtn.Font = Enum.Font.SourceSans
-spyBtn.Text = "Closure Spy"
-spyBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
-spyBtn.TextSize = 14
-end
-tstate.visBuildFeatBtns()
 
 pcall(installArchelonSpyMCP)
 pcall(runAdonisBypass)
