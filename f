@@ -195,16 +195,20 @@ local deepCapture = tstate.deepCapture
 -- local-variable main chunk (limit 200 di Luau/Roblox = penyebab GUI gagal load).
 local function buildDeepCapture()
 local function getUpvSafe(f, i)
+-- [FIX U4-UPVSAFE] return status triplet (n, v, state): "ok" |
+-- "failed" | "unavailable". Sebelumnya nil dikembalikan baik saat
+-- tidak ada upvalue berikutnya maupun saat panggilan API gagal —
+-- kegagalan API disalahartikan sebagai hasil kosong.
 	local dbg = debug
 	local getUpv = (dbg and dbg.getupvalue) or getupvalue
 	if type(getUpv) ~= "function" then
-		return nil
+		return nil, nil, "unavailable"
 	end
 	local ok, n, v = pcall(getUpv, f, i)
-	if ok then
-		return n, v
+	if not ok then
+		return nil, nil, "failed"
 	end
-	return nil
+	return n, v, "ok"
 end
 local function captureDeepContext()
 	-- [PATCH KRITIK A] Deep Trace jujur:
@@ -212,7 +216,7 @@ local function captureDeepContext()
 	--   (resmi: s l n a f). Tangani kedua bentuk (tuple Luau / table Lua).
 	-- * caller harus punya env terbaca (fe ~= nil) — frame tanpa env DITOLAK.
 	-- * ctx.status jujur: OK/PARTIAL/FAIL sesuai kelengkapan hasil.
-	local ctx = { ok = false, status = "FAIL" }
+	local ctx = { ok = false, fullOk = false, status = "FAIL" }
 	local dbg = debug
 	local getInfo = (dbg and (dbg.info or dbg.getinfo)) or getinfo
 	if type(getInfo) ~= "function" then
@@ -288,11 +292,18 @@ local function captureDeepContext()
 			upvState = "failed"
 		end
 	elseif type(getUpvOne) == "function" then
+		-- [FIX U4-UPVLOOP] bedakan "tidak ada upvalue lagi" (clean
+		-- end) dari "panggilan API gagal" (failed). Sebagian terbaca
+		-- lalu gagal -> "partial", bukan "empty".
 		upvState = "ok"
 		for i = 1, 60 do
-			local n, v = getUpvSafe(caller, i)
-			if not n then
+			local n, v, st = getUpvSafe(caller, i)
+			if st == "failed" or st == "unavailable" then
+				upvState = (#ups > 0) and "partial" or st
 				break
+			end
+			if not n then
+				break -- clean end: tidak ada upvalue lagi
 			end
 			if n ~= "env" and n ~= "_ENV" then
 				ups[#ups + 1] = { name = n, value = v }
@@ -347,16 +358,33 @@ local function captureDeepContext()
 	-- [FIX U3-DEEPSTATE A] status FINAL hanya dari state per-bagian nyata:
 	-- OK / OK (empty) / PARTIAL / FAIL — tidak ada lagi kesimpulan dari
 	-- sekadar "tabel terinisialisasi".
+	-- [FIX U4-STATUS] stateRank memasukkan "partial" (sebagian terbaca
+	-- lalu gagal): ok=4, empty=3, partial=2, unavailable=1, failed=0.
+	-- PARTIAL kini membedakan penyebab. fullOk=true hanya bila SELURUH
+	-- sub-capture berjalan (worst >= 3) — dipakai DeepBadge agar
+	-- "caller ditemukan" tidak disamakan dengan "capture lengkap".
+	local function stateRank(s)
+		if s == "ok" then return 4 end
+		if s == "empty" then return 3 end
+		if s == "partial" then return 2 end
+		if s == "unavailable" then return 1 end
+		return 0
+	end
 	local sUp, sCons, sStack = ctx.upvState, ctx.consState, ctx.stackState
 	if ctx.ok then
-		if sUp == "ok" and sCons == "ok" and sStack == "ok" then
+		local worst = math.min(stateRank(sUp), stateRank(sCons), stateRank(sStack))
+		ctx.fullOk = (worst >= 3)
+		if worst == 4 then
 			ctx.status = "OK"
-		elseif (sUp == "ok" or sUp == "empty") and (sCons == "ok" or sCons == "empty") and (sStack == "ok" or sStack == "empty") then
+		elseif worst == 3 then
 			-- semua sub-capture BERHASIL dijalankan; hasil memang bisa kosong
 			ctx.status = "OK (empty: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
+		elseif worst == 2 then
+			ctx.status = "PARTIAL (partial capture: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
+		elseif worst == 1 then
+			ctx.status = "PARTIAL (api unavailable: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
 		else
-			-- ada sub-capture yang tidak berjalan (unavailable/failed)
-			ctx.status = "PARTIAL (upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
+			ctx.status = "PARTIAL (failed: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. ")"
 		end
 	end
 	return ctx
@@ -978,8 +1006,8 @@ mainFrame.Name = "mainFrame";
 mainFrame.Parent = ArchelonSpyGUI;
 mainFrame.BackgroundColor3 = Color3.fromRGB(53, 59, 72);
 mainFrame.BorderColor3 = Color3.fromRGB(53, 59, 72);
-mainFrame.Position = UDim2.new(0.5, -380, 0.5, -207);
-mainFrame.Size = UDim2.new(0, 760, 0, 415);
+mainFrame.Position = UDim2.new(0.1, 0, 0.24, 0);
+mainFrame.Size = UDim2.new(0, 207, 0, 35);
 mainFrame.ZIndex = 8;
 mainFrame.Active = true;
 mainFrame.Draggable = true;
@@ -1453,7 +1481,7 @@ InfoFrame.BackgroundColor3 = colorSettings.Main.MainBackgroundColor;
 InfoFrame.BorderColor3 = colorSettings.Main.MainBackgroundColor;
 InfoFrame.Position = UDim2.new(0, 207, 0, 0);
 InfoFrame.Size = UDim2.new(0, 553, 0, 322);
-InfoFrame.Visible = true;
+InfoFrame.Visible = false;
 InfoFrame.ZIndex = 6;
 InfoFrameHeader.Name = "InfoFrameHeader";
 InfoFrameHeader.Parent = InfoFrame;
@@ -2174,7 +2202,7 @@ FrameDivider.BorderColor3 = Color3.fromRGB(53, 59, 72);
 FrameDivider.Position = UDim2.new(0, 3, 0, 0);
 FrameDivider.Size = UDim2.new(0, 4, 0, 322);
 FrameDivider.ZIndex = 7;
-local InfoFrameOpen = true;
+local InfoFrameOpen = false;
 CloseInfoFrame.Name = "CloseInfoFrame";
 CloseInfoFrame.Parent = InfoFrame;
 CloseInfoFrame.BackgroundColor3 = colorSettings.Main.HeaderColor;
@@ -3605,7 +3633,7 @@ RemoteScrollFrame.ChildAdded:Connect(function(child)
 	end
 	local connection = child.MouseButton1Click:Connect(function()
 		InfoHeaderText.Text = "Info: " .. remote.Name
-		mainFrame.Size = UDim2.new(0, 760, 0, 415)
+		mainFrame.Size = UDim2.new(0, 760, 0, 35)
 		OpenInfoFrame.Text = "<"
 		InfoFrame.Visible = true
 		local list = remoteLogs[idx]
@@ -3716,8 +3744,7 @@ function addToList(event, remote, argsPack, results, callType)
 		rButton.Parent = RemoteScrollFrame
 		rButton.Visible = true
 		local numberTextsize = MeasureText(rButton.Number.Text, rButton.Number.TextSize, rButton.Number.Font)
-		rButton.RemoteName.Position = UDim2.new(0, 49, 0, 0)
-		rButton.RemoteName.Size = UDim2.new(0, 160, 0, 30)
+		rButton.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
 		if name then
 			rButton.RemoteName.Text = name
 		end
@@ -3728,8 +3755,8 @@ function addToList(event, remote, argsPack, results, callType)
 				db = Instance.new("TextLabel")
 				db.Name = "DeepBadge"
 				db.BackgroundTransparency = 1
-				db.Position = UDim2.new(0, 214, 0, 6)
-				db.Size = UDim2.new(0, 16, 0, 18)
+				db.Position = UDim2.new(0, 178, 0, 4)
+				db.Size = UDim2.new(0, 24, 0, 18)
 				db.ZIndex = 4
 				db.Font = Enum.Font.SourceSansBold
 				db.Text = "D"
@@ -3743,7 +3770,7 @@ function addToList(event, remote, argsPack, results, callType)
 			do
 				local lg = remoteLogs[newIdx]
 				local lastCtx = lg and lg[#lg] and lg[#lg].deep or nil
-				db.Visible = (type(lastCtx) == "table" and lastCtx.ok == true)
+				db.Visible = (type(lastCtx) == "table" and lastCtx.fullOk == true)
 			end
 			-- [FIX U3-BADGE C3] simpan referensi badge per-index: else-branch
 			-- tidak perlu bergantung pada Parent-chain Number→rButton.
@@ -3754,7 +3781,7 @@ function addToList(event, remote, argsPack, results, callType)
 			rButton.RemoteIcon.Image = functionImage
 		end
 		buttonOffset = buttonOffset + 35
-		rButton.Position = UDim2.new(0, 10, 0, buttonOffset)
+		rButton.Position = UDim2.new(0.0912, 0, 0, buttonOffset)
 		if #remotes > 8 then
 			scrollSizeOffset = scrollSizeOffset + 35
 			RemoteScrollFrame.CanvasSize = UDim2.new(0, 0, 0, scrollSizeOffset)
@@ -3782,13 +3809,13 @@ function addToList(event, remote, argsPack, results, callType)
 			end
 			if db then
 				local lastCtx = list[#list] and list[#list].deep or nil
-				db.Visible = (type(lastCtx) == "table" and lastCtx.ok == true)
+				db.Visible = (type(lastCtx) == "table" and lastCtx.fullOk == true)
 			end
 		end
 		local numberTextsize = MeasureText(remoteButtons[i].Text, remoteButtons[i].TextSize, remoteButtons[i].Font)
 		if remoteButtons[i].Parent then
-			remoteButtons[i].Parent.RemoteName.Position = UDim2.new(0, 49, 0, 0)
-			remoteButtons[i].Parent.RemoteName.Size = UDim2.new(0, 160, 0, 30)
+			remoteButtons[i].Parent.RemoteName.Position = UDim2.new(0, numberTextsize.X + 10, 0, 0)
+			remoteButtons[i].Parent.RemoteName.Size = UDim2.new(0, math.max(20, 149 - numberTextsize.X), 0, 26)
 		end
 		remoteArgs[i] = args
 		if not callLocked and lookingAt and lookingAt == remote and lookingAtButton == remoteButtons[i] and InfoFrame.Visible then
@@ -3856,10 +3883,10 @@ CloseInfoFrame.MouseButton1Click:Connect(function()
 end);
 OpenInfoFrame.MouseButton1Click:Connect(function()
 	if not InfoFrame.Visible then
-		mainFrame.Size = UDim2.new(0, 760, 0, 415);
+		mainFrame.Size = UDim2.new(0, 760, 0, 35);
 		OpenInfoFrame.Text = "<";
 	elseif RemoteScrollFrame.Visible then
-		mainFrame.Size = UDim2.new(0, 285, 0, 415);
+		mainFrame.Size = UDim2.new(0, 207, 0, 35);
 		OpenInfoFrame.Text = ">";
 	end;
 	InfoFrame.Visible = not InfoFrame.Visible;
@@ -3867,15 +3894,15 @@ OpenInfoFrame.MouseButton1Click:Connect(function()
 end);
 Minimize.MouseButton1Click:Connect(function()
 	if RemoteScrollFrame.Visible then
-		mainFrame.Size = UDim2.new(0, 285, 0, 415);
+		mainFrame.Size = UDim2.new(0, 207, 0, 35);
 		OpenInfoFrame.Text = "<";
 		InfoFrame.Visible = false;
 	elseif InfoFrameOpen then
-		mainFrame.Size = UDim2.new(0, 760, 0, 415);
+		mainFrame.Size = UDim2.new(0, 760, 0, 35);
 		OpenInfoFrame.Text = "<";
 		InfoFrame.Visible = true;
 	else
-		mainFrame.Size = UDim2.new(0, 285, 0, 415);
+		mainFrame.Size = UDim2.new(0, 207, 0, 35);
 		OpenInfoFrame.Text = ">";
 		InfoFrame.Visible = false;
 	end;
@@ -5246,51 +5273,70 @@ end
 -- [PATCH INTG D] pemulihan hook Bindable yang bersih: dipanggil dari
 -- tstate.cleanup() — pulihkan Fire & Invoke satu per satu, reset flag.
 tstate.visRestoreBindables = function()
--- [FIX U3-RESTORE E] verifikasi PASCA-restore, bukan sekadar pcall-ok:
--- hookFunction(base, old) mengembalikan fungsi yang TERPASANG saat itu;
--- bila return ~= hook yang kita pasang, hook lama kita sudah tidak aktif
--- -> restore terkonfirmasi. Bila return == hook kita (hook tak terganti)
--- atau verifikasi tak bisa dilakukan -> status "unverified", referensi
--- & flag DIPERTAHANKAN (tidak ada klaim sukses palsu).
+-- [FIX U4-RESTORE] verifikasi pasca-restore dgn SEMANTIK BENAR:
+-- hookFunction(base, old) mengembalikan fungsi yang AKTIF sebelum call
+-- ini. Jadi:
+--   replaced == ourHook  -> hook kita sedang aktif & baru diganti old
+--                           -> RESTORED (terverifikasi: state kembali
+--                           ke persis sebelum kita memasang hook).
+--   replaced == oldRef   -> hook kita TIDAK aktif (sudah pulih / tak
+--                           pernah terpasang) -> already-restored,
+--                           flag direset (tidak ada hook kita aktif).
+--   ourHook == nil       -> tidak ada referensi hook tersimpan -> tidak
+--                           bisa verifikasi rantai -> UNVERIFIED, flag
+--                           & referensi DIPERTAHANKAN.
+--   replaced lain        -> fungsi tak terduga di posisi hook (rantai /
+--                           interferensi pihak ketiga) -> UNVERIFIED,
+--                           flag & referensi DIPERTAHANKAN.
+-- (Sebelumnya logika TERBALIK: replaced==ourHook diberi label "still
+-- active", dan ourHook==nil membuat kondisi false -> false-positive
+-- "restored".)
 local _bb = tstate.visBindables
 if not _bb then return end
 local fireRestored, invokeRestored = false, false
 local fireStatus, invokeStatus = "not hooked", "not hooked"
-if tstate.visBindFireHooked and tstate.oldBindableFire and type(hookFunction) == "function" and type(_bb.baseFire) == "function" then
-	local okF, replaced = pcall(hookFunction, _bb.baseFire, tstate.oldBindableFire)
-	if okF and type(replaced) == "function" then
-		-- hook terpasang sebelum restore = hasil call ini; restore sukses
-		-- bila hook yang terpasang itu BUKAN hook yang pernah kita pasang.
-		local stillOurHook = (tstate.visBindableFireHook and replaced == tstate.visBindableFireHook)
-		if not stillOurHook then
-			tstate.visBindFireHooked = false
-			tstate.oldBindableFire = nil
-			tstate.visBindableFireHook = nil
-			fireRestored = true
-			fireStatus = "restored"
-		else
-			fireStatus = "unverified (hook still active)"
-		end
-	else
-		fireStatus = "restore failed"
+local function doRestore(hookedFlag, oldRef, baseFn, ourHook)
+	-- returns: status, confirmed (confirmed=true -> reset flag & referensi)
+	if not hookedFlag then
+		return "not hooked", true
 	end
+	if type(oldRef) ~= "function" or type(baseFn) ~= "function" or type(hookFunction) ~= "function" then
+		return "restore failed (missing reference/API)", false
+	end
+	local okR, replaced = pcall(hookFunction, baseFn, oldRef)
+	if not okR or type(replaced) ~= "function" then
+		return "restore failed (no return value)", false
+	end
+	if ourHook == nil then
+		-- tidak ada referensi hook tersimpan -> tidak bisa verifikasi
+		return "unverified (no hook reference saved)", false
+	end
+	if replaced == ourHook then
+		-- hook kita sedang aktif & baru diganti old -> terverifikasi
+		return "restored (verified)", true
+	end
+	if replaced == oldRef then
+		-- hook kita TIDAK aktif (sudah pulih / tak pernah terpasang)
+		return "already restored (hook not active)", true
+	end
+	-- fungsi tak terduga di posisi hook (rantai / interferensi)
+	return "unverified (unexpected function in place)", false
 end
-if tstate.visBindInvokeHooked and tstate.oldBindableInvoke and type(hookFunction) == "function" and type(_bb.baseInvoke) == "function" then
-	local okI, replaced = pcall(hookFunction, _bb.baseInvoke, tstate.oldBindableInvoke)
-	if okI and type(replaced) == "function" then
-		local stillOurHook = (tstate.visBindableInvokeHook and replaced == tstate.visBindableInvokeHook)
-		if not stillOurHook then
-			tstate.visBindInvokeHooked = false
-			tstate.oldBindableInvoke = nil
-			tstate.visBindableInvokeHook = nil
-			invokeRestored = true
-			invokeStatus = "restored"
-		else
-			invokeStatus = "unverified (hook still active)"
-		end
-	else
-		invokeStatus = "restore failed"
-	end
+local fs, fc = doRestore(tstate.visBindFireHooked, tstate.oldBindableFire, _bb.baseFire, tstate.visBindableFireHook)
+fireStatus = fs
+if fc then
+	tstate.visBindFireHooked = false
+	tstate.oldBindableFire = nil
+	tstate.visBindableFireHook = nil
+	fireRestored = true
+end
+local is, ic = doRestore(tstate.visBindInvokeHooked, tstate.oldBindableInvoke, _bb.baseInvoke, tstate.visBindableInvokeHook)
+invokeStatus = is
+if ic then
+	tstate.visBindInvokeHooked = false
+	tstate.oldBindableInvoke = nil
+	tstate.visBindableInvokeHook = nil
+	invokeRestored = true
 end
 if fireRestored and invokeRestored then
 	tstate.visBindableHooked = false
@@ -5777,13 +5823,22 @@ local function scanClosures(filter)
 					elseif type(getUpv) == "function" then
 						for j = 1, 60 do
 							local okU, un, uv = pcall(getUpv, f, j)
-							if okU and un then
-								ups[#ups + 1] = tostring(un) .. " = " .. tostring(uv)
-							else
+							-- [FIX U4-CLOSURE] bedakan "panggilan API gagal" (not okU) dari
+							-- "tidak ada upvalue lagi" (okU & not un). Sebagian terbaca lalu
+							-- gagal -> dilaporkan sbg partial, bukan ditelan sbg empty.
+							if not okU then
+								upvNote = "// getupvalue call failed at index " .. tostring(j)
+								if #ups > 0 then
+									upvNote = upvNote .. " (partial: " .. tostring(#ups) .. " captured before failure)"
+								end
 								break
 							end
+							if not un then
+								break -- clean end: tidak ada upvalue lagi
+							end
+							ups[#ups + 1] = tostring(un) .. " = " .. tostring(uv)
 						end
-						if #ups == 0 then
+						if #ups == 0 and not upvNote then
 							upvNote = "// upvalues: captured — none (empty)"
 						end
 					else
@@ -5908,426 +5963,6 @@ spyBtn.TextColor3 = Color3.fromRGB(250, 251, 255)
 spyBtn.TextSize = 14
 end
 tstate.visBuildFeatBtns()
-
--- [ARCH-GUI-VISUAL] Gemini-inspired visual/layout pass.
--- Only GUI instances, styling, and presentation geometry are changed here.
--- Remote capture, hook, logging, and data-processing code are not modified.
-do
-	local Theme = {
-		Bg = Color3.fromRGB(22, 27, 34),
-		Header = Color3.fromRGB(28, 34, 43),
-		Surface = Color3.fromRGB(33, 40, 50),
-		SurfaceAlt = Color3.fromRGB(16, 20, 26),
-		Border = Color3.fromRGB(52, 61, 74),
-		Accent = Color3.fromRGB(0, 209, 178),
-		Text = Color3.fromRGB(235, 240, 245),
-		TextDim = Color3.fromRGB(139, 148, 158),
-		Red = Color3.fromRGB(232, 65, 80),
-		RedBg = Color3.fromRGB(58, 28, 36),
-	}
-
-	local function addCorner(gui, radius)
-		if gui and gui:IsA("GuiObject") and not gui:FindFirstChildOfClass("UICorner") then
-			local c = Instance.new("UICorner")
-			c.CornerRadius = UDim.new(0, radius or 6)
-			c.Parent = gui
-		end
-	end
-
-	local function addStroke(gui, color, thickness)
-		if gui and gui:IsA("GuiObject") and not gui:FindFirstChildOfClass("UIStroke") then
-			local st = Instance.new("UIStroke")
-			st.Color = color or Theme.Border
-			st.Thickness = thickness or 1
-			st.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-			st.Parent = gui
-		end
-	end
-
-	local function setPanel(panel, pos, size, accent)
-		if not panel then return end
-		panel.Position = pos
-		panel.Size = size
-		panel.BackgroundColor3 = Theme.SurfaceAlt
-		panel.BorderSizePixel = 0
-		addCorner(panel, 8)
-		addStroke(panel, accent and Theme.Accent or Theme.Border, 1)
-	end
-
-	-- Main shell and title bar.
-	mainFrame.Position = UDim2.new(0.5, -380, 0.5, -207)
-	mainFrame.Size = UDim2.new(0, 760, 0, 415)
-	mainFrame.BackgroundColor3 = Theme.Bg
-	mainFrame.BorderSizePixel = 0
-	mainFrame.ClipsDescendants = true
-	mainFrame.Active = true
-	mainFrame.Draggable = true
-	addCorner(mainFrame, 10)
-	addStroke(mainFrame, Theme.Border, 1)
-
-	Header.Parent = mainFrame
-	Header.Position = UDim2.new(0, 0, 0, 0)
-	Header.Size = UDim2.new(1, 0, 0, 40)
-	Header.BackgroundColor3 = Theme.Header
-	Header.BorderSizePixel = 0
-	Header.ZIndex = 50
-	Header.Active = true
-	addCorner(Header, 10)
-
-	HeaderShading.Position = UDim2.new(0, 0, 1, -1)
-	HeaderShading.Size = UDim2.new(1, 0, 0, 1)
-	HeaderShading.BackgroundColor3 = Theme.Border
-	HeaderShading.BorderSizePixel = 0
-	HeaderShading.ZIndex = 51
-
-	ImageButton.Parent = Header
-	ImageButton.Position = UDim2.new(0, 14, 0.5, -9)
-	ImageButton.Size = UDim2.new(0, 18, 0, 18)
-	ImageButton.ImageColor3 = Color3.fromRGB(76, 209, 55)
-	ImageButton.ZIndex = 52
-
-	HeaderTextLabel.Parent = Header
-	HeaderTextLabel.Position = UDim2.new(0, 40, 0, 0)
-	HeaderTextLabel.Size = UDim2.new(0, 150, 0, 40)
-	HeaderTextLabel.BackgroundTransparency = 1
-	HeaderTextLabel.Font = Enum.Font.GothamBold
-	HeaderTextLabel.Text = "ARCHELON SPY"
-	HeaderTextLabel.TextColor3 = Theme.Text
-	HeaderTextLabel.TextSize = 18
-	HeaderTextLabel.TextXAlignment = Enum.TextXAlignment.Left
-	HeaderTextLabel.ZIndex = 52
-
-	local keyBadge = Instance.new("TextLabel")
-	keyBadge.Name = "KeybindBadge"
-	keyBadge.Parent = Header
-	keyBadge.Size = UDim2.new(0, 26, 0, 22)
-	keyBadge.Position = UDim2.new(0, 194, 0.5, -11)
-	keyBadge.BackgroundColor3 = Theme.Surface
-	keyBadge.BorderSizePixel = 0
-	keyBadge.Font = Enum.Font.Code
-	keyBadge.Text = tostring(settings.Keybind or "P")
-	keyBadge.TextColor3 = Theme.Text
-	keyBadge.TextSize = 12
-	keyBadge.ZIndex = 52
-	addCorner(keyBadge, 5)
-	addStroke(keyBadge, Theme.Border, 1)
-
-	Minimize.Parent = Header
-	Minimize.Position = UDim2.new(1, -66, 0.5, -13)
-	Minimize.Size = UDim2.new(0, 26, 0, 26)
-	Minimize.BackgroundColor3 = Theme.Surface
-	Minimize.BorderSizePixel = 0
-	Minimize.Text = "-"
-	Minimize.TextColor3 = Theme.Text
-	Minimize.Font = Enum.Font.GothamBold
-	Minimize.TextSize = 18
-	Minimize.ZIndex = 52
-	addCorner(Minimize, 6)
-
-	CloseInfoFrame.Parent = Header
-	CloseInfoFrame.Position = UDim2.new(1, -36, 0.5, -13)
-	CloseInfoFrame.Size = UDim2.new(0, 26, 0, 26)
-	CloseInfoFrame.BackgroundColor3 = Theme.Surface
-	CloseInfoFrame.BorderSizePixel = 0
-	CloseInfoFrame.Text = "X"
-	CloseInfoFrame.TextColor3 = Theme.Text
-	CloseInfoFrame.Font = Enum.Font.GothamBold
-	CloseInfoFrame.TextSize = 14
-	CloseInfoFrame.ZIndex = 52
-	addCorner(CloseInfoFrame, 6)
-
-	OpenInfoFrame.Parent = Header
-	OpenInfoFrame.Visible = true
-	OpenInfoFrame.Position = UDim2.new(0, 230, 0.5, -11)
-	OpenInfoFrame.Size = UDim2.new(0, 22, 0, 22)
-	OpenInfoFrame.BackgroundColor3 = Theme.Surface
-	OpenInfoFrame.BorderSizePixel = 0
-	OpenInfoFrame.TextColor3 = Theme.TextDim
-	OpenInfoFrame.Font = Enum.Font.GothamBold
-	OpenInfoFrame.TextSize = 13
-	OpenInfoFrame.ZIndex = 52
-	addCorner(OpenInfoFrame, 5)
-	addStroke(OpenInfoFrame, Theme.Border, 1)
-
-	-- Two-column body: remote list on the left, selected-remote details on the right.
-	RemoteScrollFrame.Parent = mainFrame
-	RemoteScrollFrame.Position = UDim2.new(0, 0, 0, 40)
-	RemoteScrollFrame.Size = UDim2.new(0, 285, 0, 375)
-	RemoteScrollFrame.BackgroundColor3 = Theme.SurfaceAlt
-	RemoteScrollFrame.BorderSizePixel = 0
-	RemoteScrollFrame.ScrollBarThickness = 5
-	RemoteScrollFrame.ScrollBarImageColor3 = Theme.Border
-	RemoteScrollFrame.VerticalScrollBarPosition = Enum.VerticalScrollBarPosition.Right
-
-	RemoteButton.Size = UDim2.new(0, 263, 0, 30)
-	RemoteButton.BackgroundColor3 = Theme.Surface
-	RemoteButton.BorderSizePixel = 0
-	RemoteButton.Font = Enum.Font.GothamMedium
-	RemoteButton.TextColor3 = Theme.Text
-	RemoteButton.TextSize = 12
-	RemoteButton.AutoButtonColor = true
-	addCorner(RemoteButton, 6)
-	addStroke(RemoteButton, Theme.Border, 1)
-
-	RemoteIcon.Position = UDim2.new(0, 7, 0.5, -7)
-	RemoteIcon.Size = UDim2.new(0, 14, 0, 14)
-	Number.Position = UDim2.new(0, 27, 0.5, -8)
-	Number.Size = UDim2.new(0, 18, 0, 16)
-	Number.BackgroundTransparency = 1
-	Number.Font = Enum.Font.Code
-	Number.TextColor3 = Theme.Accent
-	Number.TextSize = 11
-	RemoteName.Position = UDim2.new(0, 49, 0, 0)
-	RemoteName.Size = UDim2.new(1, -82, 1, 0)
-	RemoteName.Font = Enum.Font.GothamMedium
-	RemoteName.TextColor3 = Theme.Text
-	RemoteName.TextSize = 12
-	ExpandButton.Position = UDim2.new(1, -27, 0.5, -11)
-	ExpandButton.Size = UDim2.new(0, 22, 0, 22)
-	ExpandButton.BackgroundColor3 = Theme.SurfaceAlt
-	ExpandButton.BorderSizePixel = 0
-	ExpandButton.Font = Enum.Font.GothamBold
-	ExpandButton.TextColor3 = Theme.Text
-	ExpandButton.TextSize = 14
-	addCorner(ExpandButton, 5)
-
-	FrameDivider.Parent = mainFrame
-	FrameDivider.Position = UDim2.new(0, 285, 0, 40)
-	FrameDivider.Size = UDim2.new(0, 1, 0, 375)
-	FrameDivider.BackgroundColor3 = Theme.Border
-	FrameDivider.BorderSizePixel = 0
-	FrameDivider.ZIndex = 12
-
-	InfoFrame.Parent = mainFrame
-	InfoFrame.Position = UDim2.new(0, 286, 0, 40)
-	InfoFrame.Size = UDim2.new(0, 474, 0, 375)
-	InfoFrame.BackgroundColor3 = Theme.Bg
-	InfoFrame.BorderSizePixel = 0
-	InfoFrame.Visible = true
-	InfoFrame.ZIndex = 6
-
-	InfoFrameHeader.Visible = false
-	InfoTitleShading.Visible = false
-	InfoFrameHeader.Size = UDim2.new(0, 474, 0, 30)
-	InfoFrameHeader.BackgroundColor3 = Theme.Header
-	InfoFrameHeader.BorderSizePixel = 0
-	InfoTitleShading.Size = UDim2.new(0, 474, 0, 30)
-	InfoTitleShading.BackgroundColor3 = Theme.Header
-	InfoTitleShading.BorderSizePixel = 0
-	InfoHeaderText.Position = UDim2.new(0, 14, 0, 0)
-	InfoHeaderText.Size = UDim2.new(0, 446, 0, 30)
-	InfoHeaderText.BackgroundTransparency = 1
-	InfoHeaderText.Font = Enum.Font.GothamBold
-	InfoHeaderText.Text = "Info: Select a remote"
-	InfoHeaderText.TextColor3 = Theme.Text
-	InfoHeaderText.TextSize = 15
-	InfoHeaderText.TextXAlignment = Enum.TextXAlignment.Left
-
-	CodeFrame.Position = UDim2.new(0, 14, 0, 43)
-	CodeFrame.Size = UDim2.new(0, 446, 0, 154)
-	CodeFrame.BackgroundColor3 = Theme.SurfaceAlt
-	CodeFrame.BorderSizePixel = 0
-	CodeFrame.ScrollBarThickness = 5
-	CodeFrame.ScrollBarImageColor3 = Theme.Border
-	addCorner(CodeFrame, 8)
-	addStroke(CodeFrame, Theme.Border, 1)
-	Code.Position = UDim2.new(0, 8, 0, 6)
-	Code.Size = UDim2.new(0, 430, 0, 138)
-	Code.BackgroundTransparency = 1
-	Code.Font = Enum.Font.Code
-	Code.TextColor3 = Theme.Text
-	Code.TextSize = 13
-
-	InfoButtonsScroll.Position = UDim2.new(0, 14, 0, 205)
-	InfoButtonsScroll.Size = UDim2.new(0, 446, 0, 117)
-	InfoButtonsScroll.BackgroundTransparency = 1
-	InfoButtonsScroll.BorderSizePixel = 0
-	InfoButtonsScroll.ScrollBarThickness = 5
-	InfoButtonsScroll.ScrollBarImageColor3 = Theme.Border
-	CallsScroll.Position = InfoButtonsScroll.Position
-	CallsScroll.Size = InfoButtonsScroll.Size
-	CallsScroll.BackgroundColor3 = Theme.SurfaceAlt
-	CallsScroll.BorderSizePixel = 0
-	CallsScroll.ScrollBarThickness = 5
-	CallsScroll.ScrollBarImageColor3 = Theme.Border
-	CallButton.Size = UDim2.new(0, 505, 0, 28)
-	CallButton.BackgroundColor3 = Theme.Surface
-	CallButton.BorderSizePixel = 0
-	CallButton.Font = Enum.Font.GothamMedium
-	CallButton.TextColor3 = Theme.Text
-	CallButton.TextSize = 12
-	addCorner(CallButton, 6)
-	addStroke(CallButton, Theme.Border, 1)
-
-	if tstate.visMoreBtnsHint then
-		tstate.visMoreBtnsHint.Position = UDim2.new(0, 14, 0, 324)
-		tstate.visMoreBtnsHint.Size = UDim2.new(0, 525, 0, 14)
-		tstate.visMoreBtnsHint.TextColor3 = Theme.TextDim
-		tstate.visMoreBtnsHint.Font = Enum.Font.Gotham
-	end
-
-	-- All existing auxiliary panels stay attached to the detail column.
-	-- Their child offsets are scaled to fit the narrower right-hand column.
-	local function fitPanel(panel, accent)
-		if not panel then return end
-		local sx = 474 / 553
-		setPanel(panel, UDim2.new(0, 286, 0, 40), UDim2.new(0, 474, 0, 375), accent)
-		for _, child in ipairs(panel:GetDescendants()) do
-			if child:IsA("GuiObject") then
-				local pos, size = child.Position, child.Size
-				child.Position = UDim2.new(pos.X.Scale, math.floor(pos.X.Offset * sx + 0.5), pos.Y.Scale, pos.Y.Offset)
-				child.Size = UDim2.new(size.X.Scale, math.floor(size.X.Offset * sx + 0.5), size.Y.Scale, size.Y.Offset)
-			end
-		end
-	end
-	fitPanel(ConditionsFrame, false)
-	fitPanel(tstate.visMCPPanel, false)
-	fitPanel(tstate.visScriptPanel, false)
-	fitPanel(mainFrame:FindFirstChild("ScriptScanPanel"), false)
-	fitPanel(mainFrame:FindFirstChild("ClosureSpyPanel"), false)
-	fitPanel(Deep.DeepTraceFrame, true)
-
-	-- Give the selected-remote content a matching inner width.
-	local innerWidth = 446
-	CodeFrame.Size = UDim2.new(0, innerWidth, 0, 154)
-	Code.Size = UDim2.new(0, innerWidth - 16, 0, 138)
-	CodeFrame.CanvasSize = UDim2.new(0, innerWidth, 0, 154)
-	InfoButtonsScroll.Size = UDim2.new(0, innerWidth, 0, 117)
-	CallsScroll.Size = InfoButtonsScroll.Size
-	CallButton.Size = UDim2.new(0, innerWidth - 20, 0, 28)
-	if tstate.visMoreBtnsHint then
-		tstate.visMoreBtnsHint.Visible = false
-	end
-	-- Footer controls keep their original callbacks while moving out of the scroll area.
-	PathModeBtn.Parent = InfoFrame
-	PathModeBtn.Position = UDim2.new(0, 12, 0, 344)
-	PathModeBtn.Size = UDim2.new(0, 150, 0, 20)
-	PathModeBtn.BackgroundTransparency = 1
-	PathModeBtn.TextColor3 = Theme.TextDim
-	PathModeBtn.TextXAlignment = Enum.TextXAlignment.Left
-	ClientEventToggle.Parent = InfoFrame
-	ClientEventToggle.Position = UDim2.new(1, -146, 0, 344)
-	ClientEventToggle.Size = UDim2.new(0, 134, 0, 20)
-	ClientEventToggle.BackgroundTransparency = 1
-	ClientEventToggle.TextColor3 = Theme.TextDim
-	ClientEventToggle.TextXAlignment = Enum.TextXAlignment.Right
-	local footerDivider = Instance.new("Frame")
-	footerDivider.Name = "VisualFooterDivider"
-	footerDivider.Parent = InfoFrame
-	footerDivider.Position = UDim2.new(0, 14, 0, 340)
-	footerDivider.Size = UDim2.new(0, innerWidth, 0, 1)
-	footerDivider.BackgroundColor3 = Theme.Border
-	footerDivider.BorderSizePixel = 0
-	footerDivider.ZIndex = 14
-	Deep.DeepBtn.Parent = InfoFrame
-	Deep.DeepBtn.Position = UDim2.new(0, 12, 0, 320)
-	Deep.DeepBtn.Size = UDim2.new(0, 260, 0, 20)
-	Deep.DeepBtn.BackgroundTransparency = 1
-	Deep.DeepBtn.TextColor3 = Theme.Accent
-	Deep.DeepBtn.TextXAlignment = Enum.TextXAlignment.Left
-
-	-- Fit every remaining existing button/input horizontally while keeping its row and callback.
-	local sx = innerWidth / 525
-	for _, child in ipairs(InfoButtonsScroll:GetChildren()) do
-		if child:IsA("GuiObject") and child ~= PathModeBtn and child ~= ClientEventToggle and child ~= Deep.DeepBtn then
-			local pos, size = child.Position, child.Size
-			child.Position = UDim2.new(pos.X.Scale, math.floor(pos.X.Offset * sx + 0.5), pos.Y.Scale, pos.Y.Offset)
-			child.Size = UDim2.new(size.X.Scale, math.floor(size.X.Offset * sx + 0.5), size.Y.Scale, size.Y.Offset)
-		end
-	end
-
-	-- Deep Trace content uses the full inner width and extra vertical room.
-	if Deep.DeepListScroll then
-		Deep.DeepListScroll.Size = UDim2.new(0, innerWidth, 0, 240)
-		Deep.DeepListScroll.BackgroundColor3 = Theme.SurfaceAlt
-		Deep.DeepListScroll.ScrollBarImageColor3 = Theme.Accent
-	end
-	if Deep.DeepStatus then
-		Deep.DeepStatus.Position = UDim2.new(0, 12, 0, 340)
-		Deep.DeepStatus.Size = UDim2.new(0, innerWidth, 0, 20)
-		Deep.DeepStatus.TextColor3 = Theme.Accent
-	end
-
-	-- Centre independent windows and apply the same visual language.
-	BrowserHeader.Position = UDim2.new(0.5, -115, 0.5, -160)
-	BrowseExecFrame.Position = UDim2.new(0.5, -115, 0.5, -85)
-	for _, panel in ipairs({BrowserHeader, BrowseExecFrame}) do
-		panel.BackgroundColor3 = Theme.SurfaceAlt
-		panel.BorderSizePixel = 0
-		addCorner(panel, 8)
-		addStroke(panel, Theme.Accent, 1)
-	end
-
-	-- Restyle existing controls only; no new action controls or handlers are added.
-	for _, obj in ipairs(ArchelonSpyGUI:GetDescendants()) do
-		if obj:IsA("ScrollingFrame") then
-			obj.BorderSizePixel = 0
-			obj.ScrollBarThickness = math.min(obj.ScrollBarThickness, 5)
-			obj.ScrollBarImageColor3 = Theme.Border
-			if obj ~= RemoteScrollFrame and obj ~= InfoButtonsScroll then
-				obj.BackgroundColor3 = Theme.SurfaceAlt
-			end
-			addCorner(obj, 7)
-		elseif obj:IsA("TextButton") then
-			obj.BorderSizePixel = 0
-			obj.Font = Enum.Font.GothamMedium
-			obj.TextColor3 = Theme.Text
-			obj.AutoButtonColor = true
-			if obj.Name == "Block Remote" then
-				obj.BackgroundColor3 = Theme.RedBg
-				obj.TextColor3 = Theme.Red
-			elseif obj.Name == "CloseInfoFrame" or obj.Name == "CloseInfoFrame2" or obj.Name == "BrowseExecClose" or obj.Name == "CondClose" or obj.Name == "DeepClose" or obj.Name == "MCPClose" or obj.Name == "ScriptInfoClose" or obj.Name == "ClosureSpyClose" then
-				obj.BackgroundColor3 = Theme.Header
-			else
-				obj.BackgroundColor3 = Theme.Surface
-			end
-			addCorner(obj, 6)
-			addStroke(obj, Theme.Border, 1)
-		elseif obj:IsA("TextBox") then
-			obj.BorderSizePixel = 0
-			obj.BackgroundColor3 = Theme.Surface
-			obj.TextColor3 = Theme.Text
-			obj.Font = (obj.Name == "Code" or obj.Name == "BrowseExecArgsBox") and Enum.Font.Code or Enum.Font.Gotham
-			obj.TextSize = math.min(obj.TextSize, 14)
-			addCorner(obj, 6)
-			addStroke(obj, Theme.Border, 1)
-		elseif obj:IsA("TextLabel") then
-			if obj.Font ~= Enum.Font.Code then
-				obj.Font = Enum.Font.Gotham
-			end
-		end
-	end
-
-	if tstate.visMCPBadge then
-		tstate.visMCPBadge.ZIndex = 52
-		tstate.visMCPBadge.Position = UDim2.new(0, 265, 0.5, -10)
-	end
-
-	-- Reapply footer states after the generic button theme pass.
-	PathModeBtn.BackgroundTransparency = 1
-	PathModeBtn.TextColor3 = Theme.TextDim
-	PathModeBtn.TextSize = 11
-	ClientEventToggle.BackgroundTransparency = 1
-	ClientEventToggle.TextColor3 = Theme.TextDim
-	ClientEventToggle.TextSize = 11
-	Deep.DeepBtn.BackgroundTransparency = 1
-	Deep.DeepBtn.TextColor3 = Theme.Accent
-	Deep.DeepBtn.TextSize = 12
-
-	-- Reapply the primary hierarchy colors after generic child styling.
-	mainFrame.BackgroundColor3 = Theme.Bg
-	Header.BackgroundColor3 = Theme.Header
-	RemoteScrollFrame.BackgroundColor3 = Theme.SurfaceAlt
-	InfoFrame.BackgroundColor3 = Theme.Bg
-	CodeFrame.BackgroundColor3 = Theme.SurfaceAlt
-	InfoButtonsScroll.BackgroundTransparency = 1
-	InfoButtonsScroll.BackgroundColor3 = Theme.Bg
-	InfoHeaderText.TextColor3 = Theme.Text
-	local deepTitle = Deep.DeepTraceFrame and Deep.DeepTraceFrame:FindFirstChild("DeepTitle")
-	if deepTitle then deepTitle.TextColor3 = Theme.Accent end
-	if Deep.DeepSubtitle then Deep.DeepSubtitle.TextColor3 = Theme.TextDim end
-	if Deep.DeepStatus then Deep.DeepStatus.TextColor3 = Theme.Accent end
-end
 
 pcall(installArchelonSpyMCP)
 pcall(runAdonisBypass)
