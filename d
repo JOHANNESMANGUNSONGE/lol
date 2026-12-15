@@ -357,13 +357,19 @@ local function collectConstantsDeep(fn, out, depth, visited)
 	else
 		local okP, protos = pcall(getprotos, fn)
 		if okP and type(protos) == "table" then
-			for i = 1, #protos do
-				if type(protos[i]) == "function" then
-					local okR, truncR = collectConstantsDeep(protos[i], out, depth + 1, visited)
-					ok = ok and okR
-					truncated = truncated or truncR
+				for i = 1, #protos do
+					if type(protos[i]) == "function" then
+						-- [FIX CONS-RECVAR] tangkap TIGA nilai balik (out, ok,
+						-- truncated). Sebelumnya hanya dua: tabel out masuk ke
+						-- okR (selalu truthy -> kegagalan nested tak terdeteksi),
+						-- ok masuk ke truncR (sukses nested dibaca sebagai
+						-- pemotongan -> spurious "partial"), dan truncated
+						-- yang asli HILANG. out tetap dimutasi in-place.
+						local outR, okR, truncR = collectConstantsDeep(protos[i], out, depth + 1, visited)
+						ok = ok and okR
+						truncated = truncated or truncR
+					end
 				end
-			end
 		else
 			-- getprotos gagal: subtree ini tidak dieksplor
 			ok = false
@@ -495,8 +501,12 @@ local function captureDeepContext()
 	if type(getconstants) == "function" then
 		-- [FIX CONS-PROPAGATE] status jujur: konsOk=false (getconstants gagal
 		-- di root/nested, atau getprotos error) -> "partial" bila ada data,
-		-- "failed" bila kosong; konsTrunc (batas depth/200 atau getprotos
-		-- absen) -> "partial" bila ada data — pemotongan bukan lagi "ok".
+		-- "failed" bila kosong.
+		-- [FIX CONS-TRUNC-EMPTY] konsTrunc (batas depth/200 atau getprotos
+		-- absen) -> SELALU "partial", termasuk saat #cl == 0: "empty" berarti
+		-- "pengambilan berhasil namun memang tidak ada data" — padahal
+		-- sebagian closure belum diperiksa, jadi fullOk boleh true secara
+		-- menyesatkan. Eksplorasi yang tidak tuntas tidak pernah "empty".
 		local cl, consOk, consTrunc = collectConstantsDeep(caller)
 		if #cl > 96 then
 			local trimmed = {}
@@ -509,7 +519,7 @@ local function captureDeepContext()
 		if not consOk then
 			consState = (#cl > 0) and "partial" or "failed"
 		elseif consTrunc then
-			consState = (#cl > 0) and "partial" or "empty"
+			consState = "partial"
 		else
 			consState = (#cl == 0) and "empty" or "ok"
 		end
@@ -1122,6 +1132,8 @@ end
 -- remote tercatat DUA kali di executor yang mendukung hookfunction.
 -- Field tstate (bukan local): main chunk sudah tepat di limit 200 local.
 tstate.directHooksCoverLogging = function()
+	-- [ENH-5-MON12] Bindable direct hooks juga di-cover: bila visBind*
+	-- aktif, namecall skip utk Bindable:Fire/Invoke (dedup konsisten).
 	if tstate.directColonSupported ~= true then
 		return false
 	end
@@ -1129,7 +1141,16 @@ tstate.directHooksCoverLogging = function()
 		return false
 	end
 	if type(baseUnreliableFireServer) == "function" then
-		return directHookState.unreliableFireServer == true
+		if directHookState.unreliableFireServer ~= true then return false end
+	end
+	-- Bindable: bila baseFire/baseInvoke ada TAPI direct hook tak aktif,
+	-- namecall HARUS ikut logging utk Bindable (jangan klaim covered).
+	local _bb = tstate.visBindables
+	if _bb and type(_bb.baseFire) == "function" and tstate.visBindFireHooked ~= true then
+		return false
+	end
+	if _bb and type(_bb.baseInvoke) == "function" and tstate.visBindInvokeHooked ~= true then
+		return false
 	end
 	return true
 end
@@ -1149,8 +1170,15 @@ local function installNamecall(allowMetaFallback)
 		local method = ((getnamecallmethod and getnamecallmethod()) or ""):lower()
 		if tstate.enabled and not safeCheckCaller() and typeof(self) == "Instance" then
 			local className = self.ClassName
+			-- [ENH-5-MON12] Bindable:Fire/Invoke kini di-capture via namecall
+			-- bila direct Bindable hook tidak covering (dedup via
+			-- directHooksCoverLogging). Bila direct Bindable aktif, namecall
+			-- skip — tidak double-log.
+			local bindableOutbound = (method == "fire" and className == "BindableEvent")
+				or (method == "invoke" and className == "BindableFunction")
 			local outbound = (method == "fireserver" and (className == "RemoteEvent" or className == "UnreliableRemoteEvent"))
 				or (method == "invokeserver" and className == "RemoteFunction")
+				or (bindableOutbound and not tstate.directHooksCoverLogging())
 			if outbound then
 				if table.find(BlockList, self) then
 					return nil
@@ -1192,7 +1220,15 @@ local function installNamecall(allowMetaFallback)
 						results = table.pack()
 						results.error = tostring(packed[2])
 					end
-					if tstate.handler then
+					-- [ENH-5-MON12] Bindable namecall route ke visBindableHandler
+					-- (sama dgn direct Bindable hook), BUKAN tstate.handler
+					-- (tstate.handler hanya RemoteEvent/Function). Pola
+					-- deep+handler tetap dipakai sbg trigger capture.
+					if (method == "fire" or method == "invoke") and tstate.visBindableHandler then
+						task.spawn(function()
+							pcall(tstate.visBindableHandler, self, method, args, results)
+						end)
+					elseif tstate.handler then
 						task.spawn(function()
 							pcall(tstate.handler, self, method, args, results)
 						end)
@@ -4767,7 +4803,305 @@ if not directHookState.invokeServer and hookFunction then
 		directHookState.invokeServer = true
 	end
 end
+-- ============================================================
+-- [ENH-5] ANALYSIS + INTEGRITY + GENERIC BYPASS module
+-- Tracker (schema/timing/caller) di-wire di tstate.handler (chokepoint:
+-- 4 call sites: namecall + 3 direct hooks). Integrity cek namecall +
+-- direct hooks + Bindable. Generic bypass generalize Adonis code.
+-- [ENH-5-REFACTOR] ZERO main-chunk locals: setiap helper jadi tstate.*
+-- field (Luau menghitung local do-block ke limit 200 chunk utama).
+-- ============================================================
+tstate.remoteSchemas = tstate.remoteSchemas or setmetatable({}, { __mode = "k" })
+tstate.remoteTiming = tstate.remoteTiming or setmetatable({}, { __mode = "k" })
+tstate.remoteCallers = tstate.remoteCallers or setmetatable({}, { __mode = "k" })
+tstate.timingCap = tstate.timingCap or 128
+tstate.hookIntegrityReport = { lastCheck = 0, status = "idle", fails = 0, reinstallOk = 0 }
+
+-- ANA-2.1: arg schema (typeof per posisi) + polymorphism flag
+tstate.trackArgSchema = function(remote, args)
+	local n = (args and args.n) or 0
+	local sig = {}
+	for i = 1, n do
+		sig[i] = typeof(args[i])
+	end
+	local key = (n == 0) and "(none)" or table.concat(sig, ",")
+	local schemas = tstate.remoteSchemas[remote]
+	if not schemas then
+		schemas = { total = 0, byKey = {}, maxArity = 0 }
+		tstate.remoteSchemas[remote] = schemas
+	end
+	schemas.total = schemas.total + 1
+	schemas.byKey[key] = (schemas.byKey[key] or 0) + 1
+	if n > schemas.maxArity then schemas.maxArity = n end
+	-- cap key diversity (anti memory blow): drop least-common bila > 32
+	local nk = 0
+	for _ in pairs(schemas.byKey) do nk = nk + 1 end
+	if nk > 32 then
+		local minK, minV = nil, math.huge
+		for k, v in pairs(schemas.byKey) do
+			if v < minV then minK, minV = k, v end
+		end
+		if minK then schemas.byKey[minK] = nil end
+	end
+end
+tstate.getRemoteSchemaSummary = function(remote)
+	local s = tstate.remoteSchemas[remote]
+	if not s then return nil end
+	local variants = {}
+	for k, v in pairs(s.byKey) do variants[#variants + 1] = { sig = k, count = v } end
+	table.sort(variants, function(a, b) return a.count > b.count end)
+	return {
+		total = s.total,
+		maxArity = s.maxArity,
+		polymorphic = (#variants > 1),
+		variants = variants,
+		dominant = variants[1] and variants[1].sig or nil,
+	}
+end
+
+-- ANA-2.2: timing ring buffer (no O(n) shift) + percentiles + rate
+tstate.trackTiming = function(remote, t)
+	local tm = tstate.remoteTiming[remote]
+	if not tm then
+		tm = { count = 0, firstT = t, lastT = 0, intervals = {}, head = 0, burst = 0, maxBurst = 0 }
+		tstate.remoteTiming[remote] = tm
+	end
+	tm.count = tm.count + 1
+	if tm.lastT > 0 then
+		local delta = t - tm.lastT
+		local cap = tstate.timingCap
+		tm.head = (tm.head % cap) + 1
+		tm.intervals[tm.head] = delta
+		if #tm.intervals < cap then tm.intervals[#tm.intervals + 1] = delta end
+		if delta < 0.05 then
+			tm.burst = tm.burst + 1
+			if tm.burst > tm.maxBurst then tm.maxBurst = tm.burst end
+		else
+			tm.burst = 0
+		end
+	end
+	tm.lastT = t
+end
+tstate._percentile = function(sorted, p)
+	local m = #sorted
+	if m == 0 then return 0 end
+	local idx = math.floor((p / 100) * (m - 1)) + 1
+	if idx < 1 then idx = 1 elseif idx > m then idx = m end
+	return sorted[idx]
+end
+tstate.getRemoteTimingSummary = function(remote)
+	local tm = tstate.remoteTiming[remote]
+	if not tm or #tm.intervals == 0 then return nil end
+	local sum, sorted = 0, {}
+	for _, iv in ipairs(tm.intervals) do sum = sum + iv; sorted[#sorted + 1] = iv end
+	table.sort(sorted)
+	local avg = sum / #sorted
+	return {
+		count = tm.count,
+		avgInterval = avg,
+		rate = (avg > 0) and (1 / avg) or 0,
+		p50 = tstate._percentile(sorted, 50),
+		p95 = tstate._percentile(sorted, 95),
+		maxBurst = tm.maxBurst,
+		burstNow = tm.burst,
+		samples = #sorted,
+	}
+end
+
+-- ANA-2.3: caller freq (weak-key via remote) + source fingerprint
+tstate._callerFingerprint = function(deep)
+	if not deep then return nil end
+	return tostring(deep.source or "") .. ":" .. tostring(deep.line or "?") .. ":" .. tostring(deep.name or "?")
+end
+tstate.trackCaller = function(remote, deep)
+	if not deep then return end
+	local fp = tstate._callerFingerprint(deep)
+	if not fp then return end
+	local map = tstate.remoteCallers[remote]
+	if not map then
+		map = {}
+		tstate.remoteCallers[remote] = map
+	end
+	local entry = map[fp]
+	if not entry then
+		entry = { count = 0, source = deep.source, line = deep.line, name = deep.name, fp = fp }
+		map[fp] = entry
+	end
+	entry.count = entry.count + 1
+	if deep.caller then entry.funcRef = deep.caller end
+end
+tstate.getRemoteCallerList = function(remote)
+	local map = tstate.remoteCallers[remote]
+	if not map then return {} end
+	local out = {}
+	for fp, e in pairs(map) do
+		out[#out + 1] = { func = e.funcRef, count = e.count, source = e.source, name = e.name, line = e.line, fp = fp }
+	end
+	table.sort(out, function(a, b) return a.count > b.count end)
+	return out
+end
+
+-- PROT-3.1: hook integrity check (namecall + direct + bindable)
+-- Never silent-blind: tstate.hookIntegrityReport selalu update.
+tstate.checkHookIntegrity = function()
+	local rep = tstate.hookIntegrityReport
+	rep.lastCheck = os.clock and os.clock() or 0
+	if tstate.namecallHooked then
+		if type(getrawmetatable) == "function" then
+			local okMT, mt = pcall(getrawmetatable, game)
+			if okMT and type(mt) == "table" then
+				local nc = mt.__namecall
+				if type(nc) ~= "function" then
+					tstate.namecallHooked = false
+					tstate.oldNamecall = nil
+					rep.fails = rep.fails + 1
+					local ok = installNamecall(true)
+					if ok then rep.reinstallOk = rep.reinstallOk + 1; rep.status = "reinstalled:namecall"
+					else rep.status = "failed:namecall" end
+					return rep.status
+				end
+			end
+		end
+	end
+	local broken = {}
+	if directHookState.fireServer and type(tstate.oldFireServer) ~= "function" then
+		broken[#broken + 1] = "fireServer"; directHookState.fireServer = false
+	end
+	if directHookState.unreliableFireServer and type(tstate.oldUnreliableFireServer) ~= "function" then
+		broken[#broken + 1] = "unreliableFireServer"; directHookState.unreliableFireServer = false
+	end
+	if directHookState.invokeServer and type(tstate.oldInvokeServer) ~= "function" then
+		broken[#broken + 1] = "invokeServer"; directHookState.invokeServer = false
+	end
+	if tstate.visBindFireHooked and type(tstate.visBindableFireHook) ~= "function" then
+		broken[#broken + 1] = "bindableFire"; tstate.visBindFireHooked = false
+	end
+	if tstate.visBindInvokeHooked and type(tstate.visBindableInvokeHook) ~= "function" then
+		broken[#broken + 1] = "bindableInvoke"; tstate.visBindInvokeHooked = false
+	end
+	if #broken > 0 then
+		rep.fails = rep.fails + 1
+		rep.status = "broken:" .. table.concat(broken, ",")
+		if tstate.visHookBindables then pcall(tstate.visHookBindables) end
+		pcall(refreshBlockNamecall)
+		return rep.status
+	end
+	rep.status = "ok"
+	return "ok"
+end
+tstate._startIntegrityLoop = function()
+	if not (type(task) == "table" and type(task.spawn) == "function") then return end
+	pcall(task.spawn, function()
+		local delay = 3
+		while true do
+			if not tstate.enabled then break end
+			pcall(tstate.checkHookIntegrity)
+			local st = tstate.hookIntegrityReport.status or "ok"
+			if st == "ok" then delay = 3 else delay = math.min(delay * 2, 30) end
+			task.wait(delay)
+		end
+	end)
+end
+
+-- BYPASS-3.2: generic admin framework bypass registry
+tstate.adminFrameworks = tstate.adminFrameworks or {
+	adonis = {
+		detect = function(v)
+			local typeOf = typeof or type
+			return typeOf(v) == "table"
+				and typeOf(rawget(v, "Detected")) == "function"
+				and (typeOf(rawget(v, "Kill")) == "function"
+					or (rawget(v, "Variables") ~= nil and rawget(v, "Process") ~= nil))
+		end,
+		bypass = function(v, hookf)
+			local DetectedMeth = rawget(v, "Detected")
+			local KillMeth = rawget(v, "Kill")
+			if type(DetectedMeth) == "function" then
+				pcall(hookf, DetectedMeth, function(_, _) return true end)
+			end
+			if type(KillMeth) == "function" then
+				pcall(hookf, KillMeth, function(_) return nil end)
+			end
+			return DetectedMeth ~= nil
+		end,
+	},
+	kohls = {
+		detect = function(v)
+			local typeOf = typeof or type
+			return typeOf(v) == "table"
+				and typeOf(rawget(v, "Commands")) == "table"
+				and typeOf(rawget(v, "CommandHandler")) == "function"
+		end,
+		bypass = function(v, hookf)
+			local handler = rawget(v, "CommandHandler")
+			if type(handler) ~= "function" then return false end
+			local old
+			pcall(function()
+				old = hookf(handler, function(cmd, ...)
+					if type(cmd) == "string" and cmd:lower():find("kick") then return nil end
+					return old(cmd, ...)
+				end)
+			end)
+			return true
+		end,
+	},
+	hdadmin = {
+		detect = function(v)
+			local typeOf = typeof or type
+			return typeOf(v) == "table"
+				and rawget(v, "Admin") ~= nil
+				and typeOf(rawget(v, "Kick")) == "function"
+		end,
+		bypass = function(v, hookf)
+			local kick = rawget(v, "Kick")
+			if type(kick) ~= "function" then return false end
+			pcall(hookf, kick, function() return nil end)
+			return true
+		end,
+	},
+}
+tstate.adminBypassHit = tstate.adminBypassHit or {}
+tstate.runGenericBypass = function()
+	if tstate.genericBypassDone then return tstate.genericBypassDone end
+	local gc = getgc or (debug and debug.getgc)
+	local hookf = hookfunction
+	if not (gc and hookf) then return false end
+	local hitAny = false
+	local okGc, list = pcall(gc, true)
+	if not okGc or type(list) ~= "table" then return false end
+	for _, value in ipairs(list) do
+		if typeof(value) == "table" then
+			for name, pattern in pairs(tstate.adminFrameworks) do
+				if not tstate.adminBypassHit[name] then
+					local okD, isFw = pcall(pattern.detect, value)
+					if okD and isFw then
+						local okB, did = pcall(pattern.bypass, value, hookf)
+						if okB and did then
+							tstate.adminBypassHit[name] = true
+							hitAny = true
+						end
+					end
+				end
+			end
+		end
+	end
+	tstate.genericBypassDone = hitAny
+	if tstate.adminBypassHit.adonis then
+		tstate.adonisBypassed = true
+	end
+	return hitAny
+end
+-- [ENH-5-PROT] start integrity loop (safe: pcall'd, breaks bila disabled)
+pcall(tstate._startIntegrityLoop)
+
 tstate.handler = function(self, method, args, results)
+-- [ENH-5] chokepoint: semua 4 call sites (namecall + 3 direct hooks)
+-- feed here. Trackers (schema/timing/caller) di-wire di bawah.
+	-- [ENH-5-ANA] trackers: schema + timing + caller. pcall-safe,
+	-- metadata-only (tidak ubah kebijakan log). deep dari args.deep.
+	pcall(tstate.trackArgSchema, self, args)
+	pcall(tstate.trackTiming, self, os.clock and os.clock() or 0)
+	pcall(tstate.trackCaller, self, args and args.deep or nil)
 	if method == "fireserver" and isRemoteEvent(self) then
 		if not table.find(BlockList, self) and not table.find(IgnoreList, self)
 			and not remoteMatchesArgRule(self, args, argIgnoreRules) then
@@ -6040,28 +6374,31 @@ end
 -- [PATCH INTG D] pemulihan hook Bindable yang bersih: dipanggil dari
 -- tstate.cleanup() — pulihkan Fire & Invoke satu per satu, reset flag.
 tstate.visRestoreBindables = function()
--- [FIX U4-RESTORE] verifikasi pasca-restore dgn SEMANTIK BENAR:
--- hookFunction(base, old) mengembalikan fungsi yang AKTIF sebelum call
--- ini. Jadi:
---   replaced == ourHook  -> hook kita sedang aktif & baru diganti old
---                           -> RESTORED (terverifikasi: state kembali
---                           ke persis sebelum kita memasang hook).
---   replaced == oldRef   -> hook kita TIDAK aktif (sudah pulih / tak
---                           pernah terpasang) -> already-restored,
---                           flag direset (tidak ada hook kita aktif).
---   replaced lain        -> fungsi tak terduga di posisi hook (rantai /
---                           interferensi pihak ketiga) -> UNVERIFIED,
---                           flag & referensi DIPERTAHANKAN.
--- [FIX RESTORE-ORDER] urutan pemeriksaan diperbaiki: ourHook == nil
--- diperiksa SEBELUM hookFunction dipanggil. Tanpa referensi hook,
--- hasil pemulihan tidak bisa diverifikasi — memanggil hookFunction
--- hanya mengganti state tanpa bukti hook kita yang terpasang.
--- Kondisi tidak dikenal dilaporkan UNVERIFIED tanpa menyentuh rantai
--- fungsi; flag & referensi dipertahankan utk dicek ulang nanti.
--- (Sebelumnya: hookFunction mendahului pengecekan ourHook — rantai
--- sudah telanjur diganti sebelum disimpulkan tak terverifikasi; juga
--- logika lama TERBALIK — ourHook==nil membuat kondisi false ->
--- false-positive "restored".)
+-- [FIX U5-RESTORE] SEMANTIK & VERIFIKASI:
+-- hookFunction(base, new) set-and-get: return = fungsi yang AKTIF sebelum
+-- call; tidak ada API read-only utk membaca hook aktif.
+-- [FIX RESTORE-PROBE] identitas hook aktif dicek lewat PROBE: pasang
+-- ourHook SEBAGAI DIRINYA SENDIRI; prev (return) = fungsi aktif sebelumnya.
+--   prev == ourHook -> TERVERIFIKASI milik kita (probe = no-op) ->
+--                      restore ke oldRef, lalu VERIFIKASI hasil gantinya.
+--   prev == oldRef  -> hook kita tidak aktif -> revert ke prev + verifikasi.
+--   prev lain       -> hook pihak ketiga aktif -> revert ke prev + verifikasi.
+-- [FIX RESTORE-UNDO] pemeriksaan telat harus MEMBATALKAN perubahan yang
+-- sudah terjadi: SETIAP call hookFunction yang kita lakukan diverifikasi
+-- return-nya. Bila yang digusur BUKAN fungsi yang barusan kita pasang
+-- (pihak ketiga masuk di antara dua call kita — race), fungsi yang
+-- tergusur LANGSUNG dipasang ulang (undo) dan hasil undonya pun
+-- diverifikasi. Hanya SATU undo — bila rantai masih berubah (chain in
+-- flux) berhenti & lapor jujur. Dengan ini status "unverified" kembali
+-- MENJAMIN rantai tidak berubah oleh kita (di luar jendela sesaat antara
+-- dua call yang tak terhindarkan dari API set-and-get; pola probe+revert
+-- sama seperti probe FireServer di atas).
+-- [FIX RESTORE-ORDER] ourHook == nil diperiksa SEBELUM semua call — tanpa
+-- referensi hook, UNVERIFIED tanpa menyentuh rantai sama sekali.
+-- (Riwayat: v-lama restore duluan baru cek, ourHook==nil -> false
+-- positive "restored"; round-4 probe-first, tapi restore/revert yang
+-- menggusur pihak ketiga hanya DILAPORKAN (tidak dibatalkan) dan jalur
+-- revert menganggap pcall-sukses sebagai bukti cukup.)
 local _bb = tstate.visBindables
 if not _bb then return end
 local fireRestored, invokeRestored = false, false
@@ -6081,20 +6418,77 @@ local function doRestore(hookedFlag, oldRef, baseFn, ourHook)
 	if type(oldRef) ~= "function" or type(baseFn) ~= "function" or type(hookFunction) ~= "function" then
 		return "restore failed (missing reference/API)", false
 	end
-	local okR, replaced = pcall(hookFunction, baseFn, oldRef)
-	if not okR or type(replaced) ~= "function" then
-		return "restore failed (no return value)", false
+	-- [FIX RESTORE-PROBE] PROBE dulu, pulihkan NANTI: pasang ourHook sebagai
+	-- dirinya sendiri — return-nya adalah fungsi yang aktif SEBELUM probe.
+	local okP, prev = pcall(hookFunction, baseFn, ourHook)
+	if not okP or type(prev) ~= "function" then
+		-- probe gagal/kosong: state pasca-probe tidak diketahui (bisa sudah
+		-- terpasang ourHook tanpa referensi revert) — lapor jujur, jangan
+		-- sentuh apa pun lagi.
+		return "restore failed (probe)", false
 	end
-	if replaced == ourHook then
-		-- hook kita sedang aktif & baru diganti old -> terverifikasi
-		return "restored (verified)", true
+	if prev == ourHook then
+		-- identitas TERVERIFIKASI (probe = no-op, memasang ulang fungsi yang
+		-- sama) -> aman restore, lalu VERIFIKASI hasil penggantinya.
+		local okR, replaced = pcall(hookFunction, baseFn, oldRef)
+		if not okR or type(replaced) ~= "function" then
+			return "restore failed (no return value)", false
+		end
+		if replaced == ourHook then
+			-- hook kita sedang aktif & baru diganti old -> terverifikasi
+			return "restored (verified)", true
+		end
+		if replaced == oldRef then
+			-- seseorang sudah memulihkan di antara probe & restore; state
+			-- akhir = oldRef (tujuan restore) — hook kita tidak aktif.
+			return "already restored (hook not active)", true
+		end
+		-- [FIX RESTORE-UNDO] pihak ketiga masuk di antara probe & restore —
+		-- restore barusan MENGGUSUR hook mereka. Cek terlambat tidak
+		-- berarti apa-apa tanpa pembatalan: pasang ulang fungsi yang tergusur
+		-- (undo), VERIFIKASI hasil undonya (unDisplaced harus = oldRef yang
+		-- barusan kita pasang), lalu lapor unverified.
+		local okU, unDisplaced = pcall(hookFunction, baseFn, replaced)
+		if not okU then
+			return "restore failed (could not undo)", false
+		end
+		if unDisplaced == oldRef then
+			return "unverified (chain changed during restore; displaced function reinstalled)", false
+		end
+		-- undo sendiri menggusur fungsi lain — rantai sedang diubah pihak
+		-- lain secara aktif; berhenti setelah satu undo, lapor apa adanya.
+		return "unverified (chain in flux after undo)", false
 	end
-	if replaced == oldRef then
-		-- hook kita TIDAK aktif (sudah pulih / tak pernah terpasang)
+	-- prev ~= ourHook: hook kita TIDAK aktif. Probe barusan memasang
+	-- ourHook di atas prev -> revert ke prev & VERIFIKASI hasil penggantian:
+	-- yang digusur revert harus persis ourHook yang dipasang probe —
+	-- pcall-sukses saja bukan bukti (bisa menggusur pihak ketiga).
+	local okV, displaced = pcall(hookFunction, baseFn, prev)
+	if not okV or type(displaced) ~= "function" then
+		return "restore failed (probe could not revert)", false
+	end
+	if displaced ~= ourHook then
+		-- [FIX RESTORE-UNDO] rantai berubah di antara probe & revert —
+		-- revert barusan MENGGUSUR fungsi pihak ketiga: pasang ulang fungsi
+		-- itu (undo), verifikasi hasil undonya (unDisplaced harus = prev),
+		-- lalu lapor unverified.
+		local okU, unDisplaced = pcall(hookFunction, baseFn, displaced)
+		if not okU then
+			return "restore failed (could not undo)", false
+		end
+		if unDisplaced == prev then
+			return "unverified (chain changed during revert; displaced function reinstalled)", false
+		end
+		return "unverified (chain in flux after undo)", false
+	end
+	if prev == oldRef then
+		-- hook kita tidak aktif (sudah pulih / tak pernah terpasang);
+		-- revert terverifikasi menggusur ourHook saja -> rantai utuh.
 		return "already restored (hook not active)", true
 	end
-	-- fungsi tak terduga di posisi hook (rantai / interferensi)
-	return "unverified (unexpected function in place)", false
+	-- hook pihak ketiga aktif; revert terverifikasi menggusur ourHook saja
+	-- -> rantai mereka kembali persis semula.
+	return "unverified (unexpected function in place; chain left unchanged)", false
 end
 local fs, fc = doRestore(tstate.visBindFireHooked, tstate.oldBindableFire, _bb.baseFire, tstate.visBindableFireHook)
 fireStatus = fs
@@ -6741,4 +7135,6 @@ end
 tstate.visWireClosureSpy()
 
 pcall(installArchelonSpyMCP)
-pcall(runAdonisBypass)
+-- [ENH-5-BYPASS] generic bypass (covers Adonis + Kohl's + HD Admin);
+-- runAdonisBypass lama tetap ada utk compat tapi tidak dipanggil.
+pcall(function() if tstate.runGenericBypass then tstate.runGenericBypass() end end)
