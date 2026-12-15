@@ -260,6 +260,12 @@ local function captureStackFrames(maxFrames)
 	if type(infoFn) ~= "function" then
 		return nil
 	end
+	-- [DEEP-FRAMES+] klasifikasi frame internal vs user: frame script spy
+	-- sendiri (env.script == selfScript), frame TANPA script di env (wrapper
+	-- executor / loadstring — biasanya bukan kode game), atau source yang
+	-- menyebut ArchelonSpy/__namecall. Dipakai UI (grey-out) dan
+	-- caller-finding (presisi).
+	local selfScript = rawget(getfenv and getfenv(2) or {}, "script")
 	local frames = {}
 	for level = 2, (maxFrames or 30) + 2 do
 		local ok, a, b, c, d = pcall(infoFn, level, "fnsl")
@@ -275,36 +281,63 @@ local function captureStackFrames(maxFrames)
 		if not f and not s then
 			break
 		end
+		-- [DEEP-FRAMES+] internal = true default (frame C/non-function);
+		-- frame Lua dicek env-nya (lihat komentar header fungsi).
+		local isInternal = true
+		if type(f) == "function" then
+			local srcName = tostring(s or "")
+			if srcName:find("ArchelonSpy", 1, true) or srcName:find("__namecall", 1, true) then
+				isInternal = true
+			else
+				local okE, e = pcall(getfenv, f)
+				if okE and type(e) == "table" then
+					local fsc = rawget(e, "script") or nil
+					isInternal = (fsc == nil) or (fsc == selfScript)
+				end
+			end
+		end
 		frames[#frames + 1] = {
 			func = f,
 			name = (n and n ~= "") and n or "?",
 			source = s or "?",
 			line = l or -1,
 			level = level,
+			internal = isInternal,
 		}
 	end
 	return frames
 end
 -- [DEEP-CONS] getconstants(fn) hanya memberi konstanta LEVEL ATAS fungsi itu.
 -- Rekursi getprotos (visited-set mencegah loop proto; batas depth 4 & total
--- 200) ikut membaca konstanta closure di dalamnya. Return (array, rootOk):
--- rootOk=false hanya bila getconstants pada ROOT gagal (state "failed"/"partial").
+-- 200) ikut membaca konstanta closure di dalamnya.
+-- [FIX CONS-PROPAGATE] status jujur — return kini (array, ok, truncated):
+--   ok        = false bila getconstants GAGAL pada root ATAU closure nested,
+--               atau getprotos GAGAL dipanggil (pcall error / hasil bukan
+--               tabel) — kegagalan nested diteruskan ke atas, tidak ditelan.
+--   truncated = true bila eksplorasi TIDAK tuntas: batas depth 4 / batas
+--               200 konstanta tercapai, atau getprotos tidak tersedia di
+--               executor (nesting tidak bisa dijelajahi).
+-- Sebelumnya ketiga kondisi itu dianggap sukses → consState bisa "ok"
+-- padahal data terpotong / sebagian closure gagal dibaca (fullOk menipu).
 local function collectConstantsDeep(fn, out, depth, visited)
 	out = out or {}
 	depth = depth or 0
 	visited = visited or {}
 	if depth > 4 or #out >= 200 then
-		return out, true
+		-- sisa subtree TIDAK dieksplor → bukan sukses penuh
+		return out, true, true
 	end
 	if visited[fn] then
-		return out, true
+		return out, true, false
 	end
 	visited[fn] = true
-	local rootOk = true
-	local ok, cons = pcall(getconstants, fn)
-	if ok and type(cons) == "table" then
+	local ok = true
+	local truncated = false
+	local okC, cons = pcall(getconstants, fn)
+	if okC and type(cons) == "table" then
 		for i = 1, #cons do
 			if #out >= 200 then
+				truncated = true
 				break
 			end
 			local c = cons[i]
@@ -316,19 +349,34 @@ local function collectConstantsDeep(fn, out, depth, visited)
 			end
 		end
 	else
-		rootOk = false
+		ok = false
 	end
-	if type(getprotos) == "function" then
+	if type(getprotos) ~= "function" then
+		-- API tidak tersedia: nesting tidak dieksplor → tidak boleh klaim lengkap
+		truncated = true
+	else
 		local okP, protos = pcall(getprotos, fn)
 		if okP and type(protos) == "table" then
-			for i = 1, #protos do
-				if type(protos[i]) == "function" then
-					collectConstantsDeep(protos[i], out, depth + 1, visited)
+				for i = 1, #protos do
+					if type(protos[i]) == "function" then
+						-- [FIX CONS-RECVAR] tangkap TIGA nilai balik (out, ok,
+						-- truncated). Sebelumnya hanya dua: tabel out masuk ke
+						-- okR (selalu truthy -> kegagalan nested tak terdeteksi),
+						-- ok masuk ke truncR (sukses nested dibaca sebagai
+						-- pemotongan -> spurious "partial"), dan truncated
+						-- yang asli HILANG. out tetap dimutasi in-place.
+						local outR, okR, truncR = collectConstantsDeep(protos[i], out, depth + 1, visited)
+						ok = ok and okR
+						truncated = truncated or truncR
+					end
 				end
-			end
+		else
+			-- getprotos gagal: subtree ini tidak dieksplor
+			ok = false
+			truncated = true
 		end
 	end
-	return out, rootOk
+	return out, ok, truncated
 end
 local function captureDeepContext()
 	-- [PATCH KRITIK A] Deep Trace jujur:
@@ -357,24 +405,33 @@ local function captureDeepContext()
 	end
 	-- cari fungsi pemanggil: level 2..10, pilih frame TERDALAM yang valid;
 	-- frame WAJIB punya env terbaca & bukan script ArchelonSpy sendiri.
+	-- [DEEP-FRAMES+] presisi caller: frame internal (env TANPA script —
+	-- wrapper executor / loadstring) dilewati DULU; fallback ke aturan lama
+	-- bila tak ada frame kode game murni. Tanpa ini wrapper executor bisa
+	-- terpilih sebagai "caller" — upvalues/constants/locals salah sasaran.
 	local selfScript = rawget(getfenv and getfenv(2) or {}, "script")
 	local caller, cinfo
-	for level = 2, 10 do
-		local info = callInfo(level)
-		if not info then
-			break
-		end
-		local f = info.func
-		if type(f) == "function" then
-			local okFe, eFe = pcall(getfenv, f)
-			local feCand = (okFe and eFe) or nil
-			if feCand ~= nil then
-				local fScript = rawget(feCand, "script") or nil
-				if fScript ~= selfScript then
-					caller = f
-					cinfo = info
+	for pass = 1, 2 do
+		for level = 2, 10 do
+			local info = callInfo(level)
+			if not info then
+				break
+			end
+			local f = info.func
+			if type(f) == "function" then
+				local okFe, eFe = pcall(getfenv, f)
+				local feCand = (okFe and eFe) or nil
+				if feCand ~= nil then
+					local fScript = rawget(feCand, "script") or nil
+					if fScript ~= selfScript and (pass == 2 or fScript ~= nil) then
+						caller = f
+						cinfo = info
+					end
 				end
 			end
+		end
+		if caller then
+			break
 		end
 	end
 	if type(caller) ~= "function" then
@@ -442,7 +499,15 @@ local function captureDeepContext()
 	-- konstanta closure bersarang di dalam caller (lihat helper di atas).
 	local consState = "unavailable"
 	if type(getconstants) == "function" then
-		local cl, rootOk = collectConstantsDeep(caller)
+		-- [FIX CONS-PROPAGATE] status jujur: konsOk=false (getconstants gagal
+		-- di root/nested, atau getprotos error) -> "partial" bila ada data,
+		-- "failed" bila kosong.
+		-- [FIX CONS-TRUNC-EMPTY] konsTrunc (batas depth/200 atau getprotos
+		-- absen) -> SELALU "partial", termasuk saat #cl == 0: "empty" berarti
+		-- "pengambilan berhasil namun memang tidak ada data" — padahal
+		-- sebagian closure belum diperiksa, jadi fullOk boleh true secara
+		-- menyesatkan. Eksplorasi yang tidak tuntas tidak pernah "empty".
+		local cl, consOk, consTrunc = collectConstantsDeep(caller)
 		if #cl > 96 then
 			local trimmed = {}
 			for i = 1, 96 do
@@ -451,8 +516,10 @@ local function captureDeepContext()
 			cl = trimmed
 		end
 		ctx.constants = cl
-		if not rootOk then
+		if not consOk then
 			consState = (#cl > 0) and "partial" or "failed"
+		elseif consTrunc then
+			consState = "partial"
 		else
 			consState = (#cl == 0) and "empty" or "ok"
 		end
@@ -482,6 +549,20 @@ local function captureDeepContext()
 		end
 	end
 	ctx.stackState = stackState
+	-- [FIX U4-STATUS] stateRank memasukkan "partial" (sebagian terbaca
+	-- lalu gagal): ok=4, empty=3, partial=2, unavailable=1, failed=0.
+	-- [FIX FRLOCALS-STATE] ditambah "unmapped" (frame tak terpetakan ke
+	-- level debug.getlocal) — diranking setara "partial": locals frame itu
+	-- tidak didapat, jadi capture tidak boleh klaim lengkap.
+	-- Didefinisikan sebelum bagian locals karena dipakai juga untuk
+	-- agregasi per-frame locals, bukan hanya status final.
+	local function stateRank(s)
+		if s == "ok" then return 4 end
+		if s == "empty" then return 3 end
+		if s == "partial" or s == "unmapped" then return 2 end
+		if s == "unavailable" then return 1 end
+		return 0
+	end
 	-- [DEEP-LOCALS] locals = variabel yang HIDUP di stack frame caller saat
 	-- remote dipanggil — lebih kaya dari upvalues (yang hanya data tertangkap
 	-- closure). Kalibrasi level dilakukan ULANG dengan struktur panggilan yang
@@ -491,17 +572,33 @@ local function captureDeepContext()
 	local localsState = "unavailable"
 	local dbgGetLocal = dbg and dbg.getlocal
 	if type(dbgGetLocal) == "function" then
-		local lvl = nil
-		for candidate = 1, 16 do
+		-- [DEEP-LOCALS+] kalibrasi SEKALI: map func -> DAFTAR level (struktur
+		-- panggilan identik utk debug.info & debug.getlocal). Dipakai utk
+		-- caller DAN per-frame locals — tidak scan ulang per frame.
+		-- [FIX CALIB-RECURSE] fungsi REKURSIF muncul di >1 level stack; map
+		-- lama (func -> level PERTAMA) membuat frame ke-N membaca locals
+		-- kemunculan pertama — data frame lain salah tanpa jejak. Sekarang
+		-- func -> {semua level, naik}; caller tetap pakai level pertama
+		-- (terdalam — semantik lama), frame lain memilih kemunculan pertama
+		-- >= (fr.level - 1): penomoran level captureStackFrames relatif SATU
+		-- frame lebih dalam daripada scan ini (level 2 di sana = level 1 di
+		-- sini), dan keduanya berjalan pada stack yang sama.
+		local calib = {}
+		for candidate = 1, 32 do
 			local okF, f = pcall(getInfo, candidate, "f")
 			if not okF or f == nil then
 				break
 			end
-			if f == caller then
-				lvl = candidate
-				break
+			if type(f) == "function" then
+				local lst = calib[f]
+				if lst == nil then
+					lst = {}
+					calib[f] = lst
+				end
+				lst[#lst + 1] = candidate
 			end
 		end
+		local lvl = (type(calib[caller]) == "table") and calib[caller][1] or nil
 		if lvl then
 			localsState = "ok"
 			for i = 1, 40 do
@@ -520,6 +617,82 @@ local function captureDeepContext()
 		else
 			localsState = "failed"
 		end
+		-- [DEEP-LOCALS+] per-frame locals: variabel kunci (token, state,
+		-- config) sering hidup di frame TENGAH — locals caller tunggal buta
+		-- ke layer itu. Isi locals utk 8 frame teratas.
+		-- [FIX FRLOCALS-STATE] kegagalan per-frame DICATAT di fr.localsState
+		-- ("ok"|"empty"|"partial"|"failed"|"unmapped") dan diagregasi ke
+		-- ctx.frameLocalsState. Sebelumnya pcall yang gagal hanya break
+		-- tanpa jejak & localsState hanya mencerminkan caller — fullOk tetap
+		-- true walau locals beberapa frame gagal diambil.
+		local frameLocalsState = nil
+		if type(ctx.frames) == "table" and #ctx.frames > 0 then
+			local worstFrame = 4
+			local nProc = 0
+			for fi = 1, math.min(#ctx.frames, 8) do
+				local fr = ctx.frames[fi]
+				if type(fr) == "table" and type(fr.func) == "function" then
+					nProc = nProc + 1
+					-- pilih level debug.getlocal utk frame ini: kemunculan
+					-- pertama func di >= level frame (offset -1, lihat
+					-- [FIX CALIB-RECURSE]); fallback kemunculan terakhir.
+					local flvl
+					local levels = calib[fr.func]
+					if type(levels) == "table" then
+						local want = (tonumber(fr.level) or 2) - 1
+						for lix = 1, #levels do
+							if levels[lix] >= want then
+								flvl = levels[lix]
+								break
+							end
+						end
+						flvl = flvl or levels[#levels]
+					end
+					if not flvl then
+						-- level frame tak terpetakan (mis. di luar jangkauan
+						-- scan calib) — locals frame ini TIDAK didapat
+						fr.localsState = "unmapped"
+					else
+						local flocals = {}
+						local fState = "ok"
+						for li = 1, 20 do
+							local okL, name, val = pcall(dbgGetLocal, flvl, li)
+							if not okL then
+								-- API error ≠ clean end — dicatat, bukan
+								-- ditelan break
+								fState = (#flocals > 0) and "partial" or "failed"
+								break
+							end
+							if not name then
+								break -- clean end: tidak ada local lagi
+							end
+							if name ~= "env" and name ~= "_ENV" then
+								flocals[#flocals + 1] = { name = name, value = val }
+							end
+						end
+						if fState == "ok" and #flocals == 0 then
+							fState = "empty"
+						end
+						fr.localsState = fState
+						if #flocals > 0 then
+							fr.locals = flocals
+						end
+					end
+					worstFrame = math.min(worstFrame, stateRank(fr.localsState))
+				end
+			end
+			if nProc > 0 then
+				frameLocalsState = (worstFrame >= 4 and "ok")
+					or (worstFrame == 3 and "empty")
+					or (worstFrame == 2 and "partial")
+					or (worstFrame == 1 and "unavailable")
+					or "failed"
+			end
+		end
+		-- ctx.frameLocalsState = nil bila per-frame capture tidak berjalan
+		-- (tanpa frame / semua frame tanpa func) — dikecualikan dari status
+		-- final agar jalur yang memang tidak menjanjikannya tidak dihukum.
+		ctx.frameLocalsState = frameLocalsState
 	elseif type(getlocals) == "function" then
 		local okL, map = pcall(getlocals, caller)
 		if okL and type(map) == "table" then
@@ -541,39 +714,72 @@ local function captureDeepContext()
 	end
 	ctx.locals = locals
 	ctx.localsState = localsState
+	-- [DEEP-SRCCTX] context source ±2 baris di sekitar ctx.line via
+	-- decompile, dengan CACHE per-script (decompile mahal; hasilnya dipakai
+	-- ulang antar capture). Line decompiler tidak selalu = line source asli,
+	-- UI melabeli "approx".
+	if type(decompile) == "function" and ctx.line and ctx.line > 0 then
+		local src = nil
+		local okFe, eFe = pcall(getfenv, caller)
+		local fScript = (okFe and type(eFe) == "table") and (rawget(eFe, "script") or nil) or nil
+		if fScript then
+			tstate.__decCache = tstate.__decCache or setmetatable({}, { __mode = "k" })
+			if tstate.__decCache[fScript] == nil then
+				local okS, s = pcall(decompile, fScript)
+				tstate.__decCache[fScript] = (okS and type(s) == "string" and s) or false
+			end
+			src = tstate.__decCache[fScript] or nil
+		else
+			local okS, s = pcall(decompile, caller)
+			if okS and type(s) == "string" then
+				src = s
+			end
+		end
+		if src then
+			local ctxLines = {}
+			local ln = 0
+			for line in (src .. "\n"):gmatch("(.-)\n") do
+				ln = ln + 1
+				if ln >= ctx.line - 2 and ln <= ctx.line + 2 then
+					ctxLines[#ctxLines + 1] = { n = ln, text = line }
+				end
+				if ln > ctx.line + 2 then
+					break
+				end
+			end
+			ctx.sourceContext = ctxLines
+		end
+	end
 	-- [KRITIK A3] status jujur berdasarkan kelengkapan hasil, bukan sekadar
 	-- caller ditemukan: PARTIAL bila ada bagian yang gagal/terbatas.
 	-- [FIX U3-DEEPSTATE A] status FINAL hanya dari state per-bagian nyata:
 	-- OK / OK (empty) / PARTIAL / FAIL — tidak ada lagi kesimpulan dari
 	-- sekadar "tabel terinisialisasi".
-	-- [FIX U4-STATUS] stateRank memasukkan "partial" (sebagian terbaca
-	-- lalu gagal): ok=4, empty=3, partial=2, unavailable=1, failed=0.
 	-- PARTIAL kini membedakan penyebab. fullOk=true hanya bila SELURUH
 	-- sub-capture berjalan (worst >= 3) — dipakai DeepBadge agar
 	-- "caller ditemukan" tidak disamakan dengan "capture lengkap".
-	local function stateRank(s)
-		if s == "ok" then return 4 end
-		if s == "empty" then return 3 end
-		if s == "partial" then return 2 end
-		if s == "unavailable" then return 1 end
-		return 0
-	end
+	-- [FIX FRLOCALS-STATE] agregat per-frame locals (ctx.frameLocalsState)
+	-- ikut menentukan worst — hanya bila per-frame capture memang berjalan.
 	local sUp, sCons, sStack, sLoc = ctx.upvState, ctx.consState, ctx.stackState, ctx.localsState
+	local sFLoc = ctx.frameLocalsState
 	if ctx.ok then
 		-- [DEEP-LOCALS] localsState ikut menentukan worst — status tetap jujur.
 		local worst = math.min(stateRank(sUp), stateRank(sCons), stateRank(sStack), stateRank(sLoc))
+		if sFLoc ~= nil then
+			worst = math.min(worst, stateRank(sFLoc))
+		end
 		ctx.fullOk = (worst >= 3)
 		if worst == 4 then
 			ctx.status = "OK"
 		elseif worst == 3 then
 			-- semua sub-capture BERHASIL dijalankan; hasil memang bisa kosong
-			ctx.status = "OK (empty: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+			ctx.status = "OK (empty: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. " frloc=" .. tostring(sFLoc or "n/a") .. ")"
 		elseif worst == 2 then
-			ctx.status = "PARTIAL (partial capture: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+			ctx.status = "PARTIAL (partial capture: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. " frloc=" .. tostring(sFLoc or "n/a") .. ")"
 		elseif worst == 1 then
-			ctx.status = "PARTIAL (api unavailable: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+			ctx.status = "PARTIAL (api unavailable: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. " frloc=" .. tostring(sFLoc or "n/a") .. ")"
 		else
-			ctx.status = "PARTIAL (failed: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. ")"
+			ctx.status = "PARTIAL (failed: upv=" .. sUp .. " cons=" .. sCons .. " stack=" .. sStack .. " loc=" .. sLoc .. " frloc=" .. tostring(sFLoc or "n/a") .. ")"
 		end
 	end
 	return ctx
@@ -926,6 +1132,8 @@ end
 -- remote tercatat DUA kali di executor yang mendukung hookfunction.
 -- Field tstate (bukan local): main chunk sudah tepat di limit 200 local.
 tstate.directHooksCoverLogging = function()
+	-- [ENH-5-MON12] Bindable direct hooks juga di-cover: bila visBind*
+	-- aktif, namecall skip utk Bindable:Fire/Invoke (dedup konsisten).
 	if tstate.directColonSupported ~= true then
 		return false
 	end
@@ -933,7 +1141,16 @@ tstate.directHooksCoverLogging = function()
 		return false
 	end
 	if type(baseUnreliableFireServer) == "function" then
-		return directHookState.unreliableFireServer == true
+		if directHookState.unreliableFireServer ~= true then return false end
+	end
+	-- Bindable: bila baseFire/baseInvoke ada TAPI direct hook tak aktif,
+	-- namecall HARUS ikut logging utk Bindable (jangan klaim covered).
+	local _bb = tstate.visBindables
+	if _bb and type(_bb.baseFire) == "function" and tstate.visBindFireHooked ~= true then
+		return false
+	end
+	if _bb and type(_bb.baseInvoke) == "function" and tstate.visBindInvokeHooked ~= true then
+		return false
 	end
 	return true
 end
@@ -953,8 +1170,15 @@ local function installNamecall(allowMetaFallback)
 		local method = ((getnamecallmethod and getnamecallmethod()) or ""):lower()
 		if tstate.enabled and not safeCheckCaller() and typeof(self) == "Instance" then
 			local className = self.ClassName
+			-- [ENH-5-MON12] Bindable:Fire/Invoke kini di-capture via namecall
+			-- bila direct Bindable hook tidak covering (dedup via
+			-- directHooksCoverLogging). Bila direct Bindable aktif, namecall
+			-- skip — tidak double-log.
+			local bindableOutbound = (method == "fire" and className == "BindableEvent")
+				or (method == "invoke" and className == "BindableFunction")
 			local outbound = (method == "fireserver" and (className == "RemoteEvent" or className == "UnreliableRemoteEvent"))
 				or (method == "invokeserver" and className == "RemoteFunction")
+				or (bindableOutbound and not tstate.directHooksCoverLogging())
 			if outbound then
 				if table.find(BlockList, self) then
 					return nil
@@ -984,16 +1208,27 @@ local function installNamecall(allowMetaFallback)
 					end
 					-- [DEEP-ERRPATH] log juga jalur ERROR: bila old throw (mis.
 					-- InvokeServer timeout / error dari server), dulu log hilang
-					-- total. pcall -> hasil error ditandai -> rethrow (perilaku
+					-- total. pcall -> error jadi metadata results.error -> rethrow (perilaku
 					-- caller game tetap sama).
 					local packed = table.pack(pcall(old, self, ...))
 					local results
 					if packed[1] then
 						results = table.pack(table.unpack(packed, 2, packed.n))
 					else
-						results = table.pack("--[[error]] " .. tostring(packed[2]))
+						-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+						-- remote yang throw tidak "mengembalikan" string error.
+						results = table.pack()
+						results.error = tostring(packed[2])
 					end
-					if tstate.handler then
+					-- [ENH-5-MON12] Bindable namecall route ke visBindableHandler
+					-- (sama dgn direct Bindable hook), BUKAN tstate.handler
+					-- (tstate.handler hanya RemoteEvent/Function). Pola
+					-- deep+handler tetap dipakai sbg trigger capture.
+					if (method == "fire" or method == "invoke") and tstate.visBindableHandler then
+						task.spawn(function()
+							pcall(tstate.visBindableHandler, self, method, args, results)
+						end)
+					elseif tstate.handler then
 						task.spawn(function()
 							pcall(tstate.handler, self, method, args, results)
 						end)
@@ -1035,6 +1270,10 @@ local function installNamecall(allowMetaFallback)
 	tstate.namecallTarget = target
 	tstate.namecallMode = mode
 	tstate.namecallHooked = true
+	-- [ENH-6-P6] simpan ref replacement aktif utk integrity check eksak:
+	-- mt.__namecall HARUS == replacement kita; jika bukan = game re-hook
+	-- di atas kita (chain kita di-bypass) -> deteksi eksak, bukan heuristik.
+	tstate.__activeNamecallFn = replacement
 	return true
 end
 
@@ -1063,6 +1302,8 @@ local function uninstallNamecall(force)
 		tstate.oldNamecall = nil
 		tstate.namecallTarget = nil
 		tstate.namecallMode = nil
+		-- [ENH-6-P6] clear ref replacement aktif saat uninstall
+		tstate.__activeNamecallFn = nil
 	end
 	return restored
 end
@@ -2629,14 +2870,11 @@ end;
 local function serializeValue(v, depth)
 	depth = depth or 0;
 	-- [DEEP-SER] hard cap kedalaman: tabel bersarang dalam tidak lagi
-	-- membuat rekursi tanpa batas.
+	-- membuat rekursi tanpa batas. Penanda cycle dikelola penuh oleh
+	-- tstate.serializeRoot di entry point (lihat bawah) — nested call
+	-- cukup memakai map yang ada.
 	if depth > 16 then
 		return "--[[max depth]]";
-	end
-	-- [DEEP-SER] reset penanda cycle di entry level-0 — self-healing bila
-	-- serialisasi sebelumnya error di tengah jalur (marker tertinggal).
-	if depth == 0 then
-		tstate.__serSeen = nil
 	end
 	local t = typeof(v);
 	if t == "Instance" then
@@ -2723,6 +2961,18 @@ tstate.convertTableToString = function(tbl, depth)
 	end;
 	return "{\n" .. table.concat(parts, ",\n") .. "\n" .. indent .. "}";
 end;
+-- [DEEP-SER] serializeRoot: entry point serialisasi yang SELALU mem-bracket
+-- penanda cycle (bersih di awal DAN di akhir — termasuk saat error di tengah
+-- rekursi). Fix stale marker: reset depth-0 saja tidak menutup entry point
+-- depth-1 (buildNamedListTable) — tabel normal bisa salah tampil
+-- "--[[cycle]]" setelah serialisasi sebelumnya error & meninggalkan marker.
+-- Kompatibel pola pcall(serializeValue, ...): return ok, out.
+tstate.serializeRoot = function(v, depth)
+	tstate.__serSeen = nil
+	local ok, out = pcall(serializeValue, v, depth or 0)
+	tstate.__serSeen = nil
+	return ok, out
+end
 -- [INTEGRATION] Conditions matching (diadaptasi dari Hydroxide RemoteSpy).
 -- rule = { types = {[typeof]=true}, values = {[serializedForm]=true} }
 -- types  -> cocok berdasarkan typeof(arg)
@@ -2736,7 +2986,8 @@ local function argMatchesRule(value, rule)
 		return true
 	end
 	if rule.values and next(rule.values) then
-		local ok, ser = pcall(serializeValue, value, 0)
+		-- [DEEP-SER] entry via serializeRoot (bracket cycle-marker penuh)
+		local ok, ser = tstate.serializeRoot(value, 0)
 		if ok and rule.values[ser] then
 			return true
 		end
@@ -2782,7 +3033,10 @@ local function buildNamedListTable(name, list)
 	local n = list.n or #list
 	lines[(#lines) + 1] = "local " .. name .. " = {";
 	for i = 1, n do
-		lines[(#lines) + 1] = "\t[" .. i .. "] = " .. serializeValue(list[i], 1) .. ",";
+		-- [DEEP-SER] entry point via serializeRoot: bracket cycle-marker
+		-- penuh di kedalaman berapa pun (bug stale marker di entry depth-1).
+		local ser = select(2, tstate.serializeRoot(list[i], 1))
+		lines[(#lines) + 1] = "\t[" .. i .. "] = " .. (ser or "--[[ser error]]") .. ",";
 	end;
 	lines[(#lines) + 1] = "\tn = " .. tostring(n) .. ",";
 	lines[(#lines) + 1] = "}";
@@ -3073,7 +3327,9 @@ local function wrapOnClientInvokeCallback(rf, callback)
 		end)
 		invoking = false
 		if not ok then
-			tstate.addToList(false, rf, args, { results }, "OnClientInvoke")
+			-- [DEEP-ERRPATH] error = METADATA, bukan return value (konsisten
+			-- dengan hook): callback yang throw tidak "mengembalikan" error.
+			tstate.addToList(false, rf, args, { n = 0, error = tostring(results) }, "OnClientInvoke")
 			error(results)
 		end
 		tstate.addToList(false, rf, args, results, "OnClientInvoke")
@@ -3657,11 +3913,12 @@ CondAddBtn.MouseButton1Click:Connect(function()
 		end
 		local ser
 		if val ~= nil then
-			ser = select(2, pcall(serializeValue, val, 0))
+			-- [DEEP-SER] entry via serializeRoot (bracket cycle-marker penuh)
+			ser = select(2, tstate.serializeRoot(val, 0))
 		end
 		if not ser or ser == "" then
 			-- fallback: anggap input mentah sebagai literal string
-			ser = select(2, pcall(serializeValue, raw, 0))
+			ser = select(2, tstate.serializeRoot(raw, 0))
 		end
 		if not ser or ser == "" then
 			ButtonEffect(CondAddBtn, "Bad value")
@@ -3759,10 +4016,31 @@ local function refreshDeepPanel()
 		deepRow(DeepListScroll, n, nil, string.format('<font color="#00D1B2">%s</font> @ %s:%d', deepEscape(ctx.name), deepEscape(ctx.source), ctx.line or -1))
 		n = n + 22
 		-- [DEEP-FRAMES]/[DEEP-LOCALS] hitungan locals & frames ikut tampil
-		deepRow(DeepListScroll, n, "upvalues: " .. tostring(ctx.upvalues and #ctx.upvalues or 0) .. "   constants: " .. tostring(ctx.constants and #ctx.constants or 0) .. "   locals: " .. tostring(ctx.locals and #ctx.locals or 0) .. "   frames: " .. tostring(ctx.frames and #ctx.frames or 0))
+		-- [DEEP-FRAMES+] frame internal vs user dibedakan
+		local userFrames = 0
+		for _, fr in ipairs(ctx.frames or {}) do
+			if not fr.internal then
+				userFrames = userFrames + 1
+			end
+		end
+		deepRow(DeepListScroll, n, "upvalues: " .. tostring(ctx.upvalues and #ctx.upvalues or 0) .. "   constants: " .. tostring(ctx.constants and #ctx.constants or 0) .. "   locals: " .. tostring(ctx.locals and #ctx.locals or 0) .. "   frames: " .. tostring(ctx.frames and #ctx.frames or 0) .. " (user " .. userFrames .. ")")
 		n = n + 22
 		deepRow(DeepListScroll, n, ctx.stack and ("stack captured (" .. #ctx.stack .. " chars)") or "stack unavailable")
 		n = n + 22
+		-- [DEEP-SRCCTX] ±2 baris source di sekitar ctx.line (decompiled, approx)
+		if ctx.sourceContext and #ctx.sourceContext > 0 then
+			deepRow(DeepListScroll, n, nil, '<font color="#8B94A0">source context (decompiled, approx):</font>')
+			n = n + 17
+			for _, sl in ipairs(ctx.sourceContext) do
+				local sText = tostring(sl.text or "")
+				if #sText > 90 then
+					sText = sText:sub(1, 87) .. "..."
+				end
+				local sMark = (sl.n == ctx.line) and ">" or " "
+				deepRow(DeepListScroll, n, nil, string.format('<font color="%s">%s%d | %s</font>', (sl.n == ctx.line) and "#00D1B2" or "#8B94A0", sMark, sl.n, deepEscape(sText)))
+				n = n + 17
+			end
+		end
 	elseif deepPillMode == "STACK" then
 		local text = ctx.stack or "// traceback unavailable on this executor"
 		for line in text:gmatch("[^\n]+") do
@@ -3775,11 +4053,38 @@ local function refreshDeepPanel()
 			end
 		end
 	elseif deepPillMode == "FRAMES" then
-		-- [DEEP-FRAMES] render frame-by-frame (name @ source:line)
+		-- [DEEP-FRAMES] render frame-by-frame (name @ source:line).
+		-- [DEEP-FRAMES+]/[DEEP-LOCALS+] frame internal (spy/wrapper) digelapkan
+		-- & ditandai "i"; frame user menampilkan locals-nya (max 4, dipotong).
+		-- [FIX FRLOCALS-STATE] frame TANPA locals kini menampilkan alasannya
+		-- (unmapped / partial / failed) — bukan diam-diam kosong.
 		if ctx.frames and #ctx.frames > 0 then
 			for i, fr in ipairs(ctx.frames) do
-				deepRow(DeepListScroll, n, nil, string.format('<font color="#00D1B2">[%d]</font> %s @ %s:%d', i, deepEscape(fr.name), deepEscape(fr.source), fr.line or -1))
+				local fcol = fr.internal and "#6E7681" or "#00D1B2"
+				deepRow(DeepListScroll, n, nil, string.format('<font color="%s">[%d]%s</font> %s @ %s:%d', fcol, i, fr.internal and "i" or "", deepEscape(fr.name), deepEscape(fr.source), fr.line or -1))
 				n = n + 19
+				if fr.locals and #fr.locals > 0 then
+					local parts = {}
+					for li = 1, math.min(#fr.locals, 4) do
+						local lv = select(2, tstate.serializeRoot(fr.locals[li].value, 0))
+						if not lv or lv == "" then
+							lv = tostring(fr.locals[li].value)
+						end
+						if #lv > 40 then
+							lv = lv:sub(1, 37) .. "..."
+						end
+						parts[#parts + 1] = deepEscape(fr.locals[li].name) .. "=" .. deepEscape(lv)
+					end
+					local extra = (#fr.locals > 4) and (", +" .. (#fr.locals - 4) .. " more") or ""
+					deepRow(DeepListScroll, n, nil, '<font color="#8B94A0"> - ' .. table.concat(parts, ", ") .. extra .. "</font>")
+					n = n + 17
+				elseif fr.localsState == "unmapped" then
+					deepRow(DeepListScroll, n, nil, '<font color="#6E7681"> - locals unmapped (frame beyond level calibration)</font>')
+					n = n + 17
+				elseif fr.localsState == "partial" or fr.localsState == "failed" then
+					deepRow(DeepListScroll, n, nil, '<font color="#D17A00"> - locals ' .. fr.localsState .. ' (debug.getlocal error on this frame)</font>')
+					n = n + 17
+				end
 				if n > 600 then
 					deepRow(DeepListScroll, n, "// ... truncated")
 					n = n + 19
@@ -3794,7 +4099,7 @@ local function refreshDeepPanel()
 		-- [DEEP-LOCALS] render locals frame caller (name = serialized value)
 		if ctx.locals and #ctx.locals > 0 then
 			for i, loc in ipairs(ctx.locals) do
-				local vser = select(2, pcall(serializeValue, loc.value, 0))
+				local vser = select(2, tstate.serializeRoot(loc.value, 0))
 				if not vser or vser == "" then
 					vser = tostring(loc.value)
 				end
@@ -3819,7 +4124,7 @@ local function refreshDeepPanel()
 	elseif deepPillMode == "UPVALUES" then
 		if ctx.upvalues and #ctx.upvalues > 0 then
 			for i, u in ipairs(ctx.upvalues) do
-				local vser = select(2, pcall(serializeValue, u.value, 0))
+				local vser = select(2, tstate.serializeRoot(u.value, 0))
 				if not vser or vser == "" then
 					vser = tostring(u.value)
 				end
@@ -3963,13 +4268,10 @@ local function showCallsForRemote(remote, idx, button)
 		btn.Parent = CallsScroll
 		btn.Visible = true
 		btn.Position = UDim2.new(0, 10, 0, offset)
-		-- [DEEP-ERRPATH] tandai call yang hasilnya error di label tombol
-		local errMark = ""
-		if data.results and data.results.n == 1 and type(data.results[1]) == "string"
-			and data.results[1]:sub(1, 10) == "--[[error" then
-			errMark = " (error)"
-		end
-		btn.Text = ("Call #%d [%s]%s"):format(i, callTypeLabel(data), errMark)
+		-- [DEEP-ERRPATH]/[DEEP-TIME] tandai call error & burst di label tombol
+		local errMark = (data.results and data.results.error) and " (error)" or ""
+		local burstMark = data.burst and " (burst)" or ""
+		btn.Text = ("Call #%d [%s]%s%s"):format(i, callTypeLabel(data), errMark, burstMark)
 		-- [PATCH VIS-D2] tombol Replay (via bridge MCP) di tiap baris call
 		local rp = Instance.new("TextButton")
 		rp.Name = "ReplayBtn"
@@ -4118,6 +4420,23 @@ tstate.addToList = function(event, remote, argsPack, results, callType)
 	end
 	local isClientEvent = event and results == nil
 	local name = remote.Name
+	-- [DEEP-TIME] timestamp + deteksi burst per remote (monotonic os.clock):
+	-- call beruntun < 50ms pada remote sama = burst (>= 5 rapid berturut).
+	-- Metadata saja (entry.t / entry.burst) — tidak mengubah kebijakan log.
+	local nowT = os.clock()
+	tstate.burst = tstate.burst or setmetatable({}, { __mode = "k" })
+	local bState = tstate.burst[remote]
+	if not bState then
+		bState = { count = 0 }
+		tstate.burst[remote] = bState
+	end
+	if bState.lastT and (nowT - bState.lastT) < 0.05 then
+		bState.count = (bState.count or 0) + 1
+	else
+		bState.count = 0
+	end
+	bState.lastT = nowT
+	bState.flag = (bState.count or 0) >= 5
 	local i = FindRemote(remote, args)
 	if not i then
 		table.insert(remotes, remote)
@@ -4133,7 +4452,7 @@ tstate.addToList = function(event, remote, argsPack, results, callType)
 			if okScript then scriptRef = s end
 		end
 		remoteScripts[newIdx] = scriptRef or rawget(getfenv(0), "script")
-		remoteLogs[newIdx] = { { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep } }
+		remoteLogs[newIdx] = { { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep, t = nowT, burst = bState.flag } }
 		rButton:SetAttribute("ArchelonSpyRemoteIndex", newIdx)
 		rButton.Parent = RemoteScrollFrame
 		rButton.Visible = true
@@ -4186,7 +4505,7 @@ tstate.addToList = function(event, remote, argsPack, results, callType)
 			list = {}
 			remoteLogs[i] = list
 		end
-		table.insert(list, { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep })
+		table.insert(list, { args = args, results = results, isClientEvent = isClientEvent, callType = callType, deep = args.deep, t = nowT, burst = bState.flag })
 		remoteButtons[i].Text = tostring(#list)
 		-- [FIX U3-BADGE C] badge D di-refresh dari call TERBARU remote ini
 		-- (remote yang sudah terdaftar): indikator tidak lagi tertinggal
@@ -4327,161 +4646,515 @@ if tstate.directColonSupported == nil then
 	tstate.directColonSupported = probeDirectNamecall()
 end
 tstate.namecallLoggingRequired = tstate.directColonSupported ~= true
-if not directHookState.fireServer and hookFunction then
-	local oldFireServer
-	local hookedFireServer = hookClone(function(self, ...)
-		if tstate.enabled and typeof(self) == "Instance" and isRemoteEvent(self) and not safeCheckCaller() then
-			if table.find(BlockList, self) then
-				return
-			end
-			local args = table.pack(...)
-			if remoteMatchesArgRule(self, args, argBlockRules) then
-				return
-			end
-			-- [FIX U3-POLICY B] SATU kebijakan seragam utk semua jalur hook:
-			-- ctx hasil USAHA capture selalu disimpan (status jujur ada di
-			-- dalamnya, termasuk FAIL); beda dari 'tidak ada data Deep Trace'
-			-- (args.deep == nil, karena deepCapture off). Konsisten dgn
-			-- installNamecall.
-			local deep
-			if deepCapture then
-				local okD, d = pcall(captureDeepContext)
-				if okD and type(d) == "table" then
-					deep = d
+-- [ENH-6-P1] direct hook install jadi FUNGSI re-installable — dipanggil
+-- saat load + oleh checkHookIntegrity bila hook rusak (re-hook game /
+-- restore pihak ketiga). Blok lama (3x main-chunk sekali-jalan) dibungkus
+-- jadi satu fungsi dgn gate `if not directHookState.X` per metode — idempotent.
+tstate.installDirectHooks = function()
+	if not directHookState.fireServer and hookFunction then
+		local oldFireServer
+		local hookedFireServer = hookClone(function(self, ...)
+			if tstate.enabled and typeof(self) == "Instance" and isRemoteEvent(self) and not safeCheckCaller() then
+				if table.find(BlockList, self) then
+					return
 				end
+				local args = table.pack(...)
+				if remoteMatchesArgRule(self, args, argBlockRules) then
+					return
+				end
+				-- [FIX U3-POLICY B] SATU kebijakan seragam utk semua jalur hook:
+				-- ctx hasil USAHA capture selalu disimpan (status jujur ada di
+				-- dalamnya, termasuk FAIL); beda dari 'tidak ada data Deep Trace'
+				-- (args.deep == nil, karena deepCapture off). Konsisten dgn
+				-- installNamecall.
+				local deep
+				if deepCapture then
+					local okD, d = pcall(captureDeepContext)
+					if okD and type(d) == "table" then
+						deep = d
+					end
+				end
+				-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
+				-- installNamecall) — error disimpan sbg metadata results.error.
+				local packed = table.pack(pcall(oldFireServer, self, ...))
+				local results
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+				end
+				if deep then
+					args.deep = deep
+				end
+				if tstate.handler then
+					task.spawn(function()
+						pcall(tstate.handler, self, "fireserver", args, results)
+					end)
+				end
+				if not packed[1] then
+					error(packed[2], 0)
+				end
+				return table.unpack(results, 1, results.n)
 			end
-			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
-			-- installNamecall) — hasil error ditandai --[[error]].
-			local packed = table.pack(pcall(oldFireServer, self, ...))
-			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
-			else
-				results = table.pack("--[[error]] " .. tostring(packed[2]))
-			end
-			if deep then
-				args.deep = deep
-			end
-			if tstate.handler then
-				task.spawn(function()
-					pcall(tstate.handler, self, "fireserver", args, results)
-				end)
-			end
-			if not packed[1] then
-				error(packed[2], 0)
-			end
-			return table.unpack(results, 1, results.n)
+			return oldFireServer(self, ...)
+		end)
+		local ok, previous = pcall(hookFunction, baseFireServer, hookedFireServer)
+		if ok and previous then
+			oldFireServer = previous
+			tstate.oldFireServer = tstate.oldFireServer or previous
+			directHookState.fireServer = true
 		end
-		return oldFireServer(self, ...)
-	end)
-	local ok, previous = pcall(hookFunction, baseFireServer, hookedFireServer)
-	if ok and previous then
-		oldFireServer = previous
-		tstate.oldFireServer = tstate.oldFireServer or previous
-		directHookState.fireServer = true
+	end
+	if not directHookState.unreliableFireServer and hookFunction and type(baseUnreliableFireServer) == "function" then
+		local oldUnreliableFireServer
+		local hookedUnreliableFireServer = hookClone(function(self, ...)
+			if tstate.enabled and typeof(self) == "Instance" and isRemoteEvent(self) and not safeCheckCaller() then
+				if table.find(BlockList, self) then
+					return
+				end
+				local args = table.pack(...)
+				if remoteMatchesArgRule(self, args, argBlockRules) then
+					return
+				end
+				-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
+				local deep
+				if deepCapture then
+					local okD, d = pcall(captureDeepContext)
+					if okD and type(d) == "table" then
+						deep = d
+					end
+				end
+				-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
+				-- installNamecall) — error disimpan sbg metadata results.error.
+				local packed = table.pack(pcall(oldUnreliableFireServer, self, ...))
+				local results
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+				end
+				if deep then
+					args.deep = deep
+				end
+				if tstate.handler then
+					task.spawn(function()
+						pcall(tstate.handler, self, "fireserver", args, results)
+					end)
+				end
+				if not packed[1] then
+					error(packed[2], 0)
+				end
+				return table.unpack(results, 1, results.n)
+			end
+			return oldUnreliableFireServer(self, ...)
+		end)
+		local ok, previous = pcall(hookFunction, baseUnreliableFireServer, hookedUnreliableFireServer)
+		if ok and previous then
+			oldUnreliableFireServer = previous
+			tstate.oldUnreliableFireServer = tstate.oldUnreliableFireServer or previous
+			directHookState.unreliableFireServer = true
+		end
+	end
+	if not directHookState.invokeServer and hookFunction then
+		local oldInvokeServer
+		local hookedInvokeServer = hookClone(function(self, ...)
+			if tstate.enabled and typeof(self) == "Instance" and isA(self, "RemoteFunction") and not safeCheckCaller() then
+				if table.find(BlockList, self) then
+					return nil
+				end
+				local args = table.pack(...)
+				if remoteMatchesArgRule(self, args, argBlockRules) then
+					return nil
+				end
+				-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
+				local deep
+				if deepCapture then
+					local okD, d = pcall(captureDeepContext)
+					if okD and type(d) == "table" then
+						deep = d
+					end
+				end
+				-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
+				-- installNamecall) — error disimpan sbg metadata results.error.
+				local packed = table.pack(pcall(oldInvokeServer, self, ...))
+				local results
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+				end
+				if deep then
+					args.deep = deep
+				end
+				if tstate.handler then
+					task.spawn(function()
+						pcall(tstate.handler, self, "invokeserver", args, results)
+					end)
+				end
+				if not packed[1] then
+					error(packed[2], 0)
+				end
+				return table.unpack(results, 1, results.n)
+			end
+			return oldInvokeServer(self, ...)
+		end)
+		local ok, previous = pcall(hookFunction, baseInvokeServer, hookedInvokeServer)
+		if ok and previous then
+			oldInvokeServer = previous
+			tstate.oldInvokeServer = tstate.oldInvokeServer or previous
+			directHookState.invokeServer = true
+		end
+	end
+
+	-- status jujur: directColonSupported = install berhasil minimal satu jalur
+	tstate.directColonSupported = directHookState.fireServer or directHookState.invokeServer or directHookState.unreliableFireServer
+	return tstate.directColonSupported == true
+end
+tstate.installDirectHooks() -- panggil sekali saat load (perilaku lama)
+
+-- ============================================================
+-- [ENH-5] ANALYSIS + INTEGRITY + GENERIC BYPASS module
+-- Tracker (schema/timing/caller) di-wire di tstate.handler (chokepoint:
+-- 4 call sites: namecall + 3 direct hooks). Integrity cek namecall +
+-- direct hooks + Bindable. Generic bypass generalize Adonis code.
+-- [ENH-5-REFACTOR] ZERO main-chunk locals: setiap helper jadi tstate.*
+-- field (Luau menghitung local do-block ke limit 200 chunk utama).
+-- ============================================================
+tstate.remoteSchemas = tstate.remoteSchemas or setmetatable({}, { __mode = "k" })
+tstate.remoteTiming = tstate.remoteTiming or setmetatable({}, { __mode = "k" })
+tstate.remoteCallers = tstate.remoteCallers or setmetatable({}, { __mode = "k" })
+tstate.timingCap = tstate.timingCap or 128
+tstate.hookIntegrityReport = { lastCheck = 0, status = "idle", fails = 0, reinstallOk = 0 }
+
+-- ANA-2.1: arg schema (typeof per posisi) + polymorphism flag
+tstate.trackArgSchema = function(remote, args)
+	local n = (args and args.n) or 0
+	local sig = {}
+	for i = 1, n do
+		sig[i] = typeof(args[i])
+	end
+	local key = (n == 0) and "(none)" or table.concat(sig, ",")
+	local schemas = tstate.remoteSchemas[remote]
+	if not schemas then
+		schemas = { total = 0, byKey = {}, maxArity = 0 }
+		tstate.remoteSchemas[remote] = schemas
+	end
+	schemas.total = schemas.total + 1
+	schemas.byKey[key] = (schemas.byKey[key] or 0) + 1
+	if n > schemas.maxArity then schemas.maxArity = n end
+	-- cap key diversity (anti memory blow): drop least-common bila > 32
+	local nk = 0
+	for _ in pairs(schemas.byKey) do nk = nk + 1 end
+	if nk > 32 then
+		local minK, minV = nil, math.huge
+		for k, v in pairs(schemas.byKey) do
+			if v < minV then minK, minV = k, v end
+		end
+		if minK then schemas.byKey[minK] = nil end
 	end
 end
-if not directHookState.unreliableFireServer and hookFunction and type(baseUnreliableFireServer) == "function" then
-	local oldUnreliableFireServer
-	local hookedUnreliableFireServer = hookClone(function(self, ...)
-		if tstate.enabled and typeof(self) == "Instance" and isRemoteEvent(self) and not safeCheckCaller() then
-			if table.find(BlockList, self) then
-				return
-			end
-			local args = table.pack(...)
-			if remoteMatchesArgRule(self, args, argBlockRules) then
-				return
-			end
-			-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
-			local deep
-			if deepCapture then
-				local okD, d = pcall(captureDeepContext)
-				if okD and type(d) == "table" then
-					deep = d
+tstate.getRemoteSchemaSummary = function(remote)
+	local s = tstate.remoteSchemas[remote]
+	if not s then return nil end
+	local variants = {}
+	for k, v in pairs(s.byKey) do variants[#variants + 1] = { sig = k, count = v } end
+	table.sort(variants, function(a, b) return a.count > b.count end)
+	return {
+		total = s.total,
+		maxArity = s.maxArity,
+		polymorphic = (#variants > 1),
+		variants = variants,
+		dominant = variants[1] and variants[1].sig or nil,
+	}
+end
+
+-- ANA-2.2: timing ring buffer (no O(n) shift) + percentiles + rate
+tstate.trackTiming = function(remote, t)
+	local tm = tstate.remoteTiming[remote]
+	if not tm then
+		tm = { count = 0, firstT = t, lastT = 0, intervals = {}, head = 0, burst = 0, maxBurst = 0 }
+		tstate.remoteTiming[remote] = tm
+	end
+	tm.count = tm.count + 1
+	if tm.lastT > 0 then
+		local delta = t - tm.lastT
+		local cap = tstate.timingCap
+		tm.head = (tm.head % cap) + 1
+		tm.intervals[tm.head] = delta
+		if #tm.intervals < cap then tm.intervals[#tm.intervals + 1] = delta end
+		if delta < 0.05 then
+			tm.burst = tm.burst + 1
+			if tm.burst > tm.maxBurst then tm.maxBurst = tm.burst end
+		else
+			tm.burst = 0
+		end
+	end
+	tm.lastT = t
+end
+tstate._percentile = function(sorted, p)
+	local m = #sorted
+	if m == 0 then return 0 end
+	local idx = math.floor((p / 100) * (m - 1)) + 1
+	if idx < 1 then idx = 1 elseif idx > m then idx = m end
+	return sorted[idx]
+end
+tstate.getRemoteTimingSummary = function(remote)
+	local tm = tstate.remoteTiming[remote]
+	if not tm or #tm.intervals == 0 then return nil end
+	local sum, sorted = 0, {}
+	for _, iv in ipairs(tm.intervals) do sum = sum + iv; sorted[#sorted + 1] = iv end
+	table.sort(sorted)
+	local avg = sum / #sorted
+	return {
+		count = tm.count,
+		avgInterval = avg,
+		rate = (avg > 0) and (1 / avg) or 0,
+		p50 = tstate._percentile(sorted, 50),
+		p95 = tstate._percentile(sorted, 95),
+		maxBurst = tm.maxBurst,
+		burstNow = tm.burst,
+		samples = #sorted,
+	}
+end
+
+-- ANA-2.3: caller freq (weak-key via remote) + source fingerprint
+tstate._callerFingerprint = function(deep)
+	if not deep then return nil end
+	return tostring(deep.source or "") .. ":" .. tostring(deep.line or "?") .. ":" .. tostring(deep.name or "?")
+end
+tstate.trackCaller = function(remote, deep)
+	if not deep then return end
+	local fp = tstate._callerFingerprint(deep)
+	if not fp then return end
+	local map = tstate.remoteCallers[remote]
+	if not map then
+		map = {}
+		tstate.remoteCallers[remote] = map
+	end
+	local entry = map[fp]
+	if not entry then
+		entry = { count = 0, source = deep.source, line = deep.line, name = deep.name, fp = fp }
+		map[fp] = entry
+	end
+	entry.count = entry.count + 1
+	if deep.caller then entry.funcRef = deep.caller end
+end
+tstate.getRemoteCallerList = function(remote)
+	local map = tstate.remoteCallers[remote]
+	if not map then return {} end
+	local out = {}
+	for fp, e in pairs(map) do
+		out[#out + 1] = { func = e.funcRef, count = e.count, source = e.source, name = e.name, line = e.line, fp = fp }
+	end
+	table.sort(out, function(a, b) return a.count > b.count end)
+	return out
+end
+
+-- PROT-3.1: hook integrity check (namecall + direct + bindable)
+-- Never silent-blind: tstate.hookIntegrityReport selalu update.
+tstate.checkHookIntegrity = function()
+	local rep = tstate.hookIntegrityReport
+	rep.lastCheck = os.clock and os.clock() or 0
+	if tstate.namecallHooked then
+		if type(getrawmetatable) == "function" then
+			local okMT, mt = pcall(getrawmetatable, game)
+			if okMT and type(mt) == "table" then
+				local nc = mt.__namecall
+				-- [ENH-6-P6] PERBANDINGAN EKSAK mode-aware:
+				-- - hookmetamethod MENGGANTI field -> mt.__namecall harus == replacement KITA.
+				-- - hookfunction PATCH IN-PLACE -> field tetap == target ASLI (bukan replacement).
+				-- Salah asumsi mode = false positive permanen ("broken" terus).
+				-- Vektor bypass nyata yang terdeteksi: field diganti (game hookmetamethod /
+				-- rawset) atau field non-function. Game re-hook via hookfunction hanya
+				-- MENAMBAH chain (hook kita tetap terpanggil) -> benar tidak di-flag.
+				local expected
+				if tstate.namecallMode == "hookmetamethod" then
+					expected = tstate.__activeNamecallFn
+				else
+					expected = tstate.namecallTarget
+				end
+				local brokenNC = (type(nc) ~= "function") or (type(expected) == "function" and nc ~= expected)
+				if brokenNC then
+					tstate.namecallHooked = false
+					tstate.oldNamecall = nil
+					rep.fails = rep.fails + 1
+					local ok = installNamecall(true)
+					if ok then rep.reinstallOk = rep.reinstallOk + 1; rep.status = "reinstalled:namecall"
+					else rep.status = "failed:namecall" end
+					return rep.status
 				end
 			end
-			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
-			-- installNamecall) — hasil error ditandai --[[error]].
-			local packed = table.pack(pcall(oldUnreliableFireServer, self, ...))
-			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
-			else
-				results = table.pack("--[[error]] " .. tostring(packed[2]))
-			end
-			if deep then
-				args.deep = deep
-			end
-			if tstate.handler then
-				task.spawn(function()
-					pcall(tstate.handler, self, "fireserver", args, results)
-				end)
-			end
-			if not packed[1] then
-				error(packed[2], 0)
-			end
-			return table.unpack(results, 1, results.n)
 		end
-		return oldUnreliableFireServer(self, ...)
-	end)
-	local ok, previous = pcall(hookFunction, baseUnreliableFireServer, hookedUnreliableFireServer)
-	if ok and previous then
-		oldUnreliableFireServer = previous
-		tstate.oldUnreliableFireServer = tstate.oldUnreliableFireServer or previous
-		directHookState.unreliableFireServer = true
 	end
+	local broken = {}
+	if directHookState.fireServer and type(tstate.oldFireServer) ~= "function" then
+		broken[#broken + 1] = "fireServer"; directHookState.fireServer = false
+	end
+	if directHookState.unreliableFireServer and type(tstate.oldUnreliableFireServer) ~= "function" then
+		broken[#broken + 1] = "unreliableFireServer"; directHookState.unreliableFireServer = false
+	end
+	if directHookState.invokeServer and type(tstate.oldInvokeServer) ~= "function" then
+		broken[#broken + 1] = "invokeServer"; directHookState.invokeServer = false
+	end
+	if tstate.visBindFireHooked and type(tstate.visBindableFireHook) ~= "function" then
+		broken[#broken + 1] = "bindableFire"; tstate.visBindFireHooked = false
+	end
+	if tstate.visBindInvokeHooked and type(tstate.visBindableInvokeHook) ~= "function" then
+		broken[#broken + 1] = "bindableInvoke"; tstate.visBindInvokeHooked = false
+	end
+	if #broken > 0 then
+		rep.fails = rep.fails + 1
+		rep.status = "broken:" .. table.concat(broken, ",")
+		-- [ENH-6-P1] coba RE-INSTALL direct hooks via fungsi re-installable
+		-- (sebelumnya hanya reset flag — silent-blind utk jalur direct).
+		pcall(tstate.installDirectHooks)
+		if tstate.visHookBindables then pcall(tstate.visHookBindables) end
+		pcall(refreshBlockNamecall)
+		return rep.status
+	end
+	rep.status = "ok"
+	return "ok"
 end
-if not directHookState.invokeServer and hookFunction then
-	local oldInvokeServer
-	local hookedInvokeServer = hookClone(function(self, ...)
-		if tstate.enabled and typeof(self) == "Instance" and isA(self, "RemoteFunction") and not safeCheckCaller() then
-			if table.find(BlockList, self) then
-				return nil
-			end
-			local args = table.pack(...)
-			if remoteMatchesArgRule(self, args, argBlockRules) then
-				return nil
-			end
-			-- [FIX U3-POLICY B] kebijakan capture seragam (lihat hookedFireServer).
-			local deep
-			if deepCapture then
-				local okD, d = pcall(captureDeepContext)
-				if okD and type(d) == "table" then
-					deep = d
+tstate._startIntegrityLoop = function()
+	if not (type(task) == "table" and type(task.spawn) == "function") then return end
+	pcall(task.spawn, function()
+		local delay = 3
+		-- [ENH-6-RS] budget re-scan bypass: admin framework bisa di-load
+		-- game SETELAH ArchelonSpy (lazy load) -> gc scan awal miss.
+		-- Re-scan ringan: max 2/60s window, total max 5 (bandwidth aman).
+		local rescans = 0
+		local lastRescanT = 0
+		while true do
+			if not tstate.enabled then break end
+			pcall(tstate.checkHookIntegrity)
+			local st = tstate.hookIntegrityReport.status or "ok"
+			if st == "ok" then delay = 3 else delay = math.min(delay * 2, 30) end
+			-- re-scan bypass: tiap ~21s (7 loop @ 3s) bila masih ada budget
+			local nowT = (os.clock and os.clock()) or 0
+			if rescans < 5 and (nowT - lastRescanT) > 60 then
+				if tstate.adminBypassHit and next(tstate.adminBypassHit) ~= nil then
+					-- sudah kena min. 1 framework -> tidak perlu re-scan agresif
+					-- (di-scan ulang hanya bila flag di-reset manual)
+				elseif tstate.runGenericBypass then
+					tstate.genericBypassDone = nil
+					pcall(tstate.runGenericBypass)
+					rescans = rescans + 1
+					lastRescanT = nowT
 				end
 			end
-			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
-			-- installNamecall) — hasil error ditandai --[[error]].
-			local packed = table.pack(pcall(oldInvokeServer, self, ...))
-			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
-			else
-				results = table.pack("--[[error]] " .. tostring(packed[2]))
-			end
-			if deep then
-				args.deep = deep
-			end
-			if tstate.handler then
-				task.spawn(function()
-					pcall(tstate.handler, self, "invokeserver", args, results)
-				end)
-			end
-			if not packed[1] then
-				error(packed[2], 0)
-			end
-			return table.unpack(results, 1, results.n)
+			task.wait(delay)
 		end
-		return oldInvokeServer(self, ...)
 	end)
-	local ok, previous = pcall(hookFunction, baseInvokeServer, hookedInvokeServer)
-	if ok and previous then
-		oldInvokeServer = previous
-		tstate.oldInvokeServer = tstate.oldInvokeServer or previous
-		directHookState.invokeServer = true
-	end
 end
+
+-- BYPASS-3.2: generic admin framework bypass registry
+tstate.adminFrameworks = tstate.adminFrameworks or {
+	adonis = {
+		detect = function(v)
+			local typeOf = typeof or type
+			return typeOf(v) == "table"
+				and typeOf(rawget(v, "Detected")) == "function"
+				and (typeOf(rawget(v, "Kill")) == "function"
+					or (rawget(v, "Variables") ~= nil and rawget(v, "Process") ~= nil))
+		end,
+		bypass = function(v, hookf)
+			local DetectedMeth = rawget(v, "Detected")
+			local KillMeth = rawget(v, "Kill")
+			if type(DetectedMeth) == "function" then
+				pcall(hookf, DetectedMeth, function(_, _) return true end)
+			end
+			if type(KillMeth) == "function" then
+				pcall(hookf, KillMeth, function(_) return nil end)
+			end
+			return DetectedMeth ~= nil
+		end,
+	},
+	kohls = {
+		detect = function(v)
+			local typeOf = typeof or type
+			return typeOf(v) == "table"
+				and typeOf(rawget(v, "Commands")) == "table"
+				and typeOf(rawget(v, "CommandHandler")) == "function"
+		end,
+		bypass = function(v, hookf)
+			local handler = rawget(v, "CommandHandler")
+			if type(handler) ~= "function" then return false end
+			local old
+			pcall(function()
+				old = hookf(handler, function(cmd, ...)
+					if type(cmd) == "string" and cmd:lower():find("kick") then return nil end
+					return old(cmd, ...)
+				end)
+			end)
+			return true
+		end,
+	},
+	hdadmin = {
+		detect = function(v)
+			local typeOf = typeof or type
+			return typeOf(v) == "table"
+				and rawget(v, "Admin") ~= nil
+				and typeOf(rawget(v, "Kick")) == "function"
+		end,
+		bypass = function(v, hookf)
+			local kick = rawget(v, "Kick")
+			if type(kick) ~= "function" then return false end
+			pcall(hookf, kick, function() return nil end)
+			return true
+		end,
+	},
+}
+tstate.adminBypassHit = tstate.adminBypassHit or {}
+tstate.runGenericBypass = function()
+	if tstate.genericBypassDone then return tstate.genericBypassDone end
+	local gc = getgc or (debug and debug.getgc)
+	local hookf = hookfunction
+	if not (gc and hookf) then return false end
+	local hitAny = false
+	local okGc, list = pcall(gc, true)
+	if not okGc or type(list) ~= "table" then return false end
+	for _, value in ipairs(list) do
+		if typeof(value) == "table" then
+			for name, pattern in pairs(tstate.adminFrameworks) do
+				if not tstate.adminBypassHit[name] then
+					local okD, isFw = pcall(pattern.detect, value)
+					if okD and isFw then
+						local okB, did = pcall(pattern.bypass, value, hookf)
+						if okB and did then
+							tstate.adminBypassHit[name] = true
+							hitAny = true
+						end
+					end
+				end
+			end
+		end
+	end
+	tstate.genericBypassDone = hitAny
+	if tstate.adminBypassHit.adonis then
+		tstate.adonisBypassed = true
+	end
+	return hitAny
+end
+-- [ENH-5-PROT] start integrity loop (safe: pcall'd, breaks bila disabled)
+pcall(tstate._startIntegrityLoop)
+
 tstate.handler = function(self, method, args, results)
+-- [ENH-5] chokepoint: semua 4 call sites (namecall + 3 direct hooks)
+-- feed here. Trackers (schema/timing/caller) di-wire di bawah.
+	-- [ENH-5-ANA] trackers: schema + timing + caller. pcall-safe,
+	-- metadata-only (tidak ubah kebijakan log). deep dari args.deep.
+	pcall(tstate.trackArgSchema, self, args)
+	pcall(tstate.trackTiming, self, os.clock and os.clock() or 0)
+	pcall(tstate.trackCaller, self, args and args.deep or nil)
 	if method == "fireserver" and isRemoteEvent(self) then
 		if not table.find(BlockList, self) and not table.find(IgnoreList, self)
 			and not remoteMatchesArgRule(self, args, argIgnoreRules) then
@@ -4669,10 +5342,12 @@ local function installArchelonSpyMCP()
 				value = previewValue(pack[i], 0, {}),
 			}
 		end
+		-- [DEEP-ERRPATH] metadata error (remote throw) ikut ke preview MCP
 		return {
 			count = n,
 			values = values,
 			truncated = n > maxItems,
+			error = pack.error,
 		}
 	end
 
@@ -4943,6 +5618,7 @@ local function installArchelonSpyMCP()
 		"clear",
 		"ui",
 		"activity",
+		"report", -- [ENH-6-BR] hasil analisis remote-centric
 	}
 
 	bridge.ping = function()
@@ -5340,6 +6016,87 @@ local function installArchelonSpyMCP()
 		return { ok = true, activity = out, count = #activity }
 	end
 
+	-- [ENH-6-BR] bridge.report(): gabungan schema + timing + caller + log
+	-- stats per remote dalam SATU API. Index: bridge.report(1) / name:
+	-- bridge.report("RemoteName"). Tanpa argumen: ringkasan semua remote
+	-- yang punya data analisis. Depth analysis dari ENH-5 tracker.
+	bridge.report = function(indexOrName)
+		local function statsFor(remote)
+			local schemaSum = tstate.getRemoteSchemaSummary and tstate.getRemoteSchemaSummary(remote)
+			local timingSum = tstate.getRemoteTimingSummary and tstate.getRemoteTimingSummary(remote)
+			local callerList = tstate.getRemoteCallerList and tstate.getRemoteCallerList(remote)
+			local entries = {}
+			if schemaSum then
+				entries[#entries + 1] = {
+					kind = "schema", total = schemaSum.total, maxArity = schemaSum.maxArity,
+					polymorphic = schemaSum.polymorphic, dominant = schemaSum.dominant,
+					variants = #schemaSum.variants,
+				}
+			end
+			if timingSum then
+				entries[#entries + 1] = {
+					kind = "timing", count = timingSum.count, rate = timingSum.rate,
+					avgInterval = timingSum.avgInterval, p50 = timingSum.p50, p95 = timingSum.p95,
+					maxBurst = timingSum.maxBurst, burstNow = timingSum.burstNow, samples = timingSum.samples,
+				}
+			end
+			if callerList and #callerList > 0 then
+				-- top 5 caller by frequency (fingerprint: source:line:name)
+				local top = {}
+				for i = 1, math.min(#callerList, 5) do
+					local c = callerList[i]
+					top[#top + 1] = { count = c.count, source = c.source, name = c.name, line = c.line }
+				end
+				entries[#entries + 1] = { kind = "callers", distinct = #callerList, top = top }
+			end
+			local entry = {
+				name = (type(remote) == "table" and remote.Name) or "?",
+				className = (type(remote) == "table" and remote.ClassName) or "?",
+				analysis = entries,
+			}
+			return entry
+		end
+		if indexOrName ~= nil then
+			-- by index or by name
+			local remote = nil
+			if type(indexOrName) == "number" then
+				remote = remotes[indexOrName]
+			elseif type(indexOrName) == "string" then
+				for i = 1, #remotes do
+					if remotes[i] and remotes[i].Name == indexOrName then
+						remote = remotes[i]
+						break
+					end
+				end
+			end
+			if not remote then
+				return { ok = false, error = "remote not found: " .. tostring(indexOrName) }
+			end
+			local out = statsFor(remote)
+			out.ok = true
+			out.index = (type(indexOrName) == "number") and indexOrName or table.find(remotes, remote)
+			return out
+		end
+		-- ringkasan semua remote dgn data analisis (schema track)
+		local out = {}
+		local seen = {}
+		for key in pairs(tstate.remoteSchemas or {}) do
+			if not seen[key] then
+				seen[key] = true
+				out[#out + 1] = statsFor(key)
+			end
+		end
+		-- sort by total schema calls desc
+		table.sort(out, function(a, b)
+			local ta = 0
+			for _, e in ipairs(a.analysis) do if e.kind == "schema" then ta = e.total end end
+			local tb = 0
+			for _, e in ipairs(b.analysis) do if e.kind == "schema" then tb = e.total end end
+			return ta > tb
+		end)
+		return { ok = true, remotes = out, count = #out, note = "analysis-only; fire/replay via bridge.fire/replay" }
+	end
+
 	local targets = {}
 	local seenTargets = {}
 	local function addTarget(target)
@@ -5684,7 +6441,10 @@ if not tstate.visBindFireHooked then
 			if packed[1] then
 				results = table.pack(table.unpack(packed, 2, packed.n))
 			else
-				results = table.pack("--[[error]] " .. tostring(packed[2]))
+				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+				-- remote yang throw tidak "mengembalikan" string error.
+				results = table.pack()
+				results.error = tostring(packed[2])
 			end
 			if tstate.visBindableHandler then
 				tstate.visBindableHandler(self, "fire", args, results)
@@ -5717,7 +6477,10 @@ if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
 			if packed[1] then
 				results = table.pack(table.unpack(packed, 2, packed.n))
 			else
-				results = table.pack("--[[error]] " .. tostring(packed[2]))
+				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+				-- remote yang throw tidak "mengembalikan" string error.
+				results = table.pack()
+				results.error = tostring(packed[2])
 			end
 			if tstate.visBindableHandler then
 				tstate.visBindableHandler(self, "invoke", args, results)
@@ -5746,24 +6509,31 @@ end
 -- [PATCH INTG D] pemulihan hook Bindable yang bersih: dipanggil dari
 -- tstate.cleanup() — pulihkan Fire & Invoke satu per satu, reset flag.
 tstate.visRestoreBindables = function()
--- [FIX U4-RESTORE] verifikasi pasca-restore dgn SEMANTIK BENAR:
--- hookFunction(base, old) mengembalikan fungsi yang AKTIF sebelum call
--- ini. Jadi:
---   replaced == ourHook  -> hook kita sedang aktif & baru diganti old
---                           -> RESTORED (terverifikasi: state kembali
---                           ke persis sebelum kita memasang hook).
---   replaced == oldRef   -> hook kita TIDAK aktif (sudah pulih / tak
---                           pernah terpasang) -> already-restored,
---                           flag direset (tidak ada hook kita aktif).
---   ourHook == nil       -> tidak ada referensi hook tersimpan -> tidak
---                           bisa verifikasi rantai -> UNVERIFIED, flag
---                           & referensi DIPERTAHANKAN.
---   replaced lain        -> fungsi tak terduga di posisi hook (rantai /
---                           interferensi pihak ketiga) -> UNVERIFIED,
---                           flag & referensi DIPERTAHANKAN.
--- (Sebelumnya logika TERBALIK: replaced==ourHook diberi label "still
--- active", dan ourHook==nil membuat kondisi false -> false-positive
--- "restored".)
+-- [FIX U5-RESTORE] SEMANTIK & VERIFIKASI:
+-- hookFunction(base, new) set-and-get: return = fungsi yang AKTIF sebelum
+-- call; tidak ada API read-only utk membaca hook aktif.
+-- [FIX RESTORE-PROBE] identitas hook aktif dicek lewat PROBE: pasang
+-- ourHook SEBAGAI DIRINYA SENDIRI; prev (return) = fungsi aktif sebelumnya.
+--   prev == ourHook -> TERVERIFIKASI milik kita (probe = no-op) ->
+--                      restore ke oldRef, lalu VERIFIKASI hasil gantinya.
+--   prev == oldRef  -> hook kita tidak aktif -> revert ke prev + verifikasi.
+--   prev lain       -> hook pihak ketiga aktif -> revert ke prev + verifikasi.
+-- [FIX RESTORE-UNDO] pemeriksaan telat harus MEMBATALKAN perubahan yang
+-- sudah terjadi: SETIAP call hookFunction yang kita lakukan diverifikasi
+-- return-nya. Bila yang digusur BUKAN fungsi yang barusan kita pasang
+-- (pihak ketiga masuk di antara dua call kita — race), fungsi yang
+-- tergusur LANGSUNG dipasang ulang (undo) dan hasil undonya pun
+-- diverifikasi. Hanya SATU undo — bila rantai masih berubah (chain in
+-- flux) berhenti & lapor jujur. Dengan ini status "unverified" kembali
+-- MENJAMIN rantai tidak berubah oleh kita (di luar jendela sesaat antara
+-- dua call yang tak terhindarkan dari API set-and-get; pola probe+revert
+-- sama seperti probe FireServer di atas).
+-- [FIX RESTORE-ORDER] ourHook == nil diperiksa SEBELUM semua call — tanpa
+-- referensi hook, UNVERIFIED tanpa menyentuh rantai sama sekali.
+-- (Riwayat: v-lama restore duluan baru cek, ourHook==nil -> false
+-- positive "restored"; round-4 probe-first, tapi restore/revert yang
+-- menggusur pihak ketiga hanya DILAPORKAN (tidak dibatalkan) dan jalur
+-- revert menganggap pcall-sukses sebagai bukti cukup.)
 local _bb = tstate.visBindables
 if not _bb then return end
 local fireRestored, invokeRestored = false, false
@@ -5773,27 +6543,87 @@ local function doRestore(hookedFlag, oldRef, baseFn, ourHook)
 	if not hookedFlag then
 		return "not hooked", true
 	end
-	if type(oldRef) ~= "function" or type(baseFn) ~= "function" or type(hookFunction) ~= "function" then
-		return "restore failed (missing reference/API)", false
-	end
-	local okR, replaced = pcall(hookFunction, baseFn, oldRef)
-	if not okR or type(replaced) ~= "function" then
-		return "restore failed (no return value)", false
-	end
+	-- [FIX RESTORE-ORDER] cek referensi SEBELUM menyentuh rantai: tanpa
+	-- ourHook, hasilnya tak terverifikasi — JANGAN panggil hookFunction
+	-- (tidak mengubah rantai fungsi yang identitasnya tak bisa dipastikan).
 	if ourHook == nil then
 		-- tidak ada referensi hook tersimpan -> tidak bisa verifikasi
 		return "unverified (no hook reference saved)", false
 	end
-	if replaced == ourHook then
-		-- hook kita sedang aktif & baru diganti old -> terverifikasi
-		return "restored (verified)", true
+	if type(oldRef) ~= "function" or type(baseFn) ~= "function" or type(hookFunction) ~= "function" then
+		return "restore failed (missing reference/API)", false
 	end
-	if replaced == oldRef then
-		-- hook kita TIDAK aktif (sudah pulih / tak pernah terpasang)
+	-- [FIX RESTORE-PROBE] PROBE dulu, pulihkan NANTI: pasang ourHook sebagai
+	-- dirinya sendiri — return-nya adalah fungsi yang aktif SEBELUM probe.
+	local okP, prev = pcall(hookFunction, baseFn, ourHook)
+	if not okP or type(prev) ~= "function" then
+		-- probe gagal/kosong: state pasca-probe tidak diketahui (bisa sudah
+		-- terpasang ourHook tanpa referensi revert) — lapor jujur, jangan
+		-- sentuh apa pun lagi.
+		return "restore failed (probe)", false
+	end
+	if prev == ourHook then
+		-- identitas TERVERIFIKASI (probe = no-op, memasang ulang fungsi yang
+		-- sama) -> aman restore, lalu VERIFIKASI hasil penggantinya.
+		local okR, replaced = pcall(hookFunction, baseFn, oldRef)
+		if not okR or type(replaced) ~= "function" then
+			return "restore failed (no return value)", false
+		end
+		if replaced == ourHook then
+			-- hook kita sedang aktif & baru diganti old -> terverifikasi
+			return "restored (verified)", true
+		end
+		if replaced == oldRef then
+			-- seseorang sudah memulihkan di antara probe & restore; state
+			-- akhir = oldRef (tujuan restore) — hook kita tidak aktif.
+			return "already restored (hook not active)", true
+		end
+		-- [FIX RESTORE-UNDO] pihak ketiga masuk di antara probe & restore —
+		-- restore barusan MENGGUSUR hook mereka. Cek terlambat tidak
+		-- berarti apa-apa tanpa pembatalan: pasang ulang fungsi yang tergusur
+		-- (undo), VERIFIKASI hasil undonya (unDisplaced harus = oldRef yang
+		-- barusan kita pasang), lalu lapor unverified.
+		local okU, unDisplaced = pcall(hookFunction, baseFn, replaced)
+		if not okU then
+			return "restore failed (could not undo)", false
+		end
+		if unDisplaced == oldRef then
+			return "unverified (chain changed during restore; displaced function reinstalled)", false
+		end
+		-- undo sendiri menggusur fungsi lain — rantai sedang diubah pihak
+		-- lain secara aktif; berhenti setelah satu undo, lapor apa adanya.
+		return "unverified (chain in flux after undo)", false
+	end
+	-- prev ~= ourHook: hook kita TIDAK aktif. Probe barusan memasang
+	-- ourHook di atas prev -> revert ke prev & VERIFIKASI hasil penggantian:
+	-- yang digusur revert harus persis ourHook yang dipasang probe —
+	-- pcall-sukses saja bukan bukti (bisa menggusur pihak ketiga).
+	local okV, displaced = pcall(hookFunction, baseFn, prev)
+	if not okV or type(displaced) ~= "function" then
+		return "restore failed (probe could not revert)", false
+	end
+	if displaced ~= ourHook then
+		-- [FIX RESTORE-UNDO] rantai berubah di antara probe & revert —
+		-- revert barusan MENGGUSUR fungsi pihak ketiga: pasang ulang fungsi
+		-- itu (undo), verifikasi hasil undonya (unDisplaced harus = prev),
+		-- lalu lapor unverified.
+		local okU, unDisplaced = pcall(hookFunction, baseFn, displaced)
+		if not okU then
+			return "restore failed (could not undo)", false
+		end
+		if unDisplaced == prev then
+			return "unverified (chain changed during revert; displaced function reinstalled)", false
+		end
+		return "unverified (chain in flux after undo)", false
+	end
+	if prev == oldRef then
+		-- hook kita tidak aktif (sudah pulih / tak pernah terpasang);
+		-- revert terverifikasi menggusur ourHook saja -> rantai utuh.
 		return "already restored (hook not active)", true
 	end
-	-- fungsi tak terduga di posisi hook (rantai / interferensi)
-	return "unverified (unexpected function in place)", false
+	-- hook pihak ketiga aktif; revert terverifikasi menggusur ourHook saja
+	-- -> rantai mereka kembali persis semula.
+	return "unverified (unexpected function in place; chain left unchanged)", false
 end
 local fs, fc = doRestore(tstate.visBindFireHooked, tstate.oldBindableFire, _bb.baseFire, tstate.visBindableFireHook)
 fireStatus = fs
@@ -6440,4 +7270,6 @@ end
 tstate.visWireClosureSpy()
 
 pcall(installArchelonSpyMCP)
-pcall(runAdonisBypass)
+-- [ENH-5-BYPASS] generic bypass (covers Adonis + Kohl's + HD Admin);
+-- runAdonisBypass lama tetap ada utk compat tapi tidak dipanggil.
+pcall(function() if tstate.runGenericBypass then tstate.runGenericBypass() end end)
