@@ -1168,7 +1168,25 @@ local function installNamecall(allowMetaFallback)
 	local mode
 	local replacement = hookClone(function(self, ...)
 		local method = ((getnamecallmethod and getnamecallmethod()) or ""):lower()
-		if tstate.enabled and not safeCheckCaller() and typeof(self) == "Instance" then
+		-- [ENH-5-LIFE] method namecall destroy/clone pada remote instance
+		-- -> lifecycle tracking (state-only). Dispatch tSTATE (bukan local
+		-- isRemoteInstance: closure ini dideklarasikan SEBELUM local itu
+		-- lexically visible; runtime lookup tetap aman). pcall: tracker
+		-- tidak boleh mengganggu jalur asli (yield/rethrow tetap jalan).
+		-- Sengaja TIDAK digate safeCheckCaller: destroy/clone dari console/
+		-- exploit user juga lifecycle info yg relevan (arahan: "Clone ->
+		-- handler sementara / exploit"). Self-pollution aman: destroy remote
+		-- temporer internal (setup, line ~1088) terjadi SEBELUM hook pasang.
+		if tstate.enabled and typeof(self) == "Instance"
+			and (method == "destroy" or method == "clone") and tstate.lifecycleTracking ~= false then
+			pcall(function()
+				if tstate.isRemoteInstanceCheck and tstate.trackRemoteLifecycle
+					and tstate.isRemoteInstanceCheck(self) then
+					tstate.trackRemoteLifecycle(self, method)
+				end
+			end)
+		end
+			if tstate.enabled and not safeCheckCaller() and typeof(self) == "Instance" then
 			local className = self.ClassName
 			-- [ENH-5-MON12] Bindable:Fire/Invoke kini di-capture via namecall
 			-- bila direct Bindable hook tidak covering (dedup via
@@ -1243,14 +1261,20 @@ local function installNamecall(allowMetaFallback)
 		return old(self, ...)
 	end)
 
+		-- [FIX TS-RINGBUF] getrawmetatable dibungkus pcall: sebelumnya panggilan
+		-- tanpa guard bisa crash installNamecall (dipanggil saat LOAD via
+		-- refreshBlockNamecall di line ~5117) pada executor yang membatasi
+		-- getrawmetatable terhadap game -> seluruh script gagal load.
 	if type(hookFunction) == "function" and type(getrawmetatable) == "function" then
-		local mt = getrawmetatable(game)
-		target = mt and mt.__namecall or nil
-		if type(target) == "function" then
-			local ok, previous = pcall(hookFunction, target, replacement)
-			if ok and type(previous) == "function" then
-				old = previous
-				mode = "hookfunction"
+		local okMT, mt = pcall(getrawmetatable, game)
+		if okMT and type(mt) == "table" then
+			target = mt and mt.__namecall or nil
+			if type(target) == "function" then
+				local ok, previous = pcall(hookFunction, target, replacement)
+				if ok and type(previous) == "function" then
+					old = previous
+					mode = "hookfunction"
+				end
 			end
 		end
 	end
@@ -1302,17 +1326,23 @@ local function uninstallNamecall(force)
 	return restored
 end
 
-local function refreshBlockNamecall()
-	local blocking = #BlockList > 0
-	-- [FIX TS-HOOK-2] install hook bila deep+handler aktif walau tanpa blocklist
-	-- [FIX-DL] ... kecuali hook direct terverifikasi sudah meng-cover logging
-	-- semua jalur (namecall cukup dipakai untuk block list saja).
-	if tstate.namecallLoggingRequired or blocking
-		or (deepCapture and tstate.handler ~= nil and not tstate.directHooksCoverLogging()) then
-		return installNamecall(blocking)
+	local function refreshBlockNamecall()
+		local blocking = #BlockList > 0
+		-- [FIX TS-HOOK-2] install hook bila deep+handler aktif walau tanpa blocklist
+		-- [FIX-DL] ... kecuali hook direct terverifikasi sudah meng-cover logging
+		-- semua jalur (namecall cukup dipakai untuk block list saja).
+		-- [ENH-5-LIFE] lifecycle tracking butuh __namecall tetap terpasang
+		-- (destroy/clone TIDAK dicover direct hook — direct hook hanya
+		-- FireServer/InvokeServer/Bindable). Tanpa ini, executor dgn direct
+		-- colon hook akan uninstall namecall → destroy/clone tak tercatat.
+		-- Dedup logging tetap aman: replacement memakai directCovered.
+		if tstate.namecallLoggingRequired or blocking
+			or (deepCapture and tstate.handler ~= nil and not tstate.directHooksCoverLogging())
+			or (tstate.lifecycleTracking ~= false) then
+			return installNamecall(blocking)
+		end
+		return uninstallNamecall(false)
 	end
-	return uninstallNamecall(false)
-end
 
 local function resolveAdonisEnv()
 	local gc = getgc or (debug and debug.getgc)
@@ -3155,6 +3185,10 @@ end;
 local function isRemoteInstance(obj)
 	return typeof(obj) == "Instance" and (isRemoteEvent(obj) or isA(obj, "RemoteFunction"))
 end
+-- [ENH-5-LIFE] expose ke namecall replacement (closure di line ~1169
+-- dideklarasikan sebelum local ini lexically visible; field tstate =
+-- runtime lookup). Kontrak: pakai helper ini, tidak duplikat logika.
+tstate.isRemoteInstanceCheck = isRemoteInstance
 -- [PATCH KRITIK C1] BindableEvent/BindableFunction = komunikasi ANTAR-SCRIPT
 -- lokal (bukan client-server). ArchelonSpy sebelumnya RemoteSpy murni; kini
 -- Bindable dideteksi & bisa dipantau (toggle ON/OFF, default ON).
@@ -3563,6 +3597,20 @@ CopyDecompiled.MouseButton1Click:Connect(function()
 		return;
 	end;
 	if not decompiling and remoteIdx and lookingAt then
+		-- [FIX TS-DECOMP-NIL] sebelumnya decompile(remoteScripts[remoteIdx])
+		-- dipanggil tanpa cek: bila tidak ada scriptRef tercatat (executor
+		-- non-Synapse / getcallingscript unavailable), decompile(nil) throw
+		-- -> pcall menelan error & user cuma lihat "Decompilation error".
+		-- Sekarang di-guard: tampilkan "Script unavailable" tanpa spinner.
+		local scriptRef = remoteScripts[remoteIdx]
+		if typeof(scriptRef) ~= "Instance" then
+			CopyDecompiled.Text = "Script unavailable";
+			CopyDecompiled.TextColor3 = Color3.fromRGB(232, 65, 24);
+			task.wait(1.6);
+			CopyDecompiled.Text = "Copy decompiled script";
+			CopyDecompiled.TextColor3 = Color3.fromRGB(250, 251, 255);
+			return;
+		end;
 		decompiling = true;
 		task.spawn(function()
 			while decompiling do
@@ -3582,7 +3630,7 @@ CopyDecompiled.MouseButton1Click:Connect(function()
 		end);
 		local success = {
 			pcall(function()
-				setclipboard(decompile(remoteScripts[remoteIdx]));
+				setclipboard(decompile(scriptRef));
 			end)
 		};
 		decompiling = false;
@@ -4816,6 +4864,17 @@ tstate.remoteTiming = tstate.remoteTiming or setmetatable({}, { __mode = "k" })
 tstate.remoteCallers = tstate.remoteCallers or setmetatable({}, { __mode = "k" })
 tstate.timingCap = tstate.timingCap or 128
 tstate.hookIntegrityReport = { lastCheck = 0, status = "idle", fails = 0, reinstallOk = 0 }
+-- [ENH-5-LIFE] Remote Lifecycle Tracking state: list destroy/clone remote
+-- (FIFO, cap di bawah) — state-only, tanpa UI.
+-- [ENH-5-RET] RemoteFunction return-type distribution (weak-key map).
+tstate.remoteLifecycle = tstate.remoteLifecycle or {}
+tstate.remoteLifecycleCap = tstate.remoteLifecycleCap or 500
+tstate.remoteReturnTypes = tstate.remoteReturnTypes or setmetatable({}, { __mode = "k" })
+-- [ENH-5-LIFE] default ON; user bisa matikan via tstate.lifecycleTracking = false
+-- (refreshBlockNamecall membaca flag ini — hook __namecall dilepas bila OFF).
+if tstate.lifecycleTracking == nil then
+	tstate.lifecycleTracking = true
+end
 
 -- ANA-2.1: arg schema (typeof per posisi) + polymorphism flag
 tstate.trackArgSchema = function(remote, args)
@@ -4872,7 +4931,12 @@ tstate.trackTiming = function(remote, t)
 		local cap = tstate.timingCap
 		tm.head = (tm.head % cap) + 1
 		tm.intervals[tm.head] = delta
-		if #tm.intervals < cap then tm.intervals[#tm.intervals + 1] = delta end
+		-- [FIX TS-RINGDUP] baris append dihapus: ring buffer sudah menulis ke
+		-- tm.intervals[tm.head]; append "#tm.intervals < cap" MEMDUPLIKASI
+		-- delta terakhir selama fase pengisian (head < cap) -> count, avg, p50,
+		-- p95 (getRemoteTimingSummary) terhitung dari N+1 sample dgn 1 duplikat.
+		-- Setelah cap terisi append no-op, jadi bug hanya menyentuh remote dgn
+		-- <128 call — tepatnya remote yang paling sering dianalisis.
 		if delta < 0.05 then
 			tm.burst = tm.burst + 1
 			if tm.burst > tm.maxBurst then tm.maxBurst = tm.burst end
@@ -4881,6 +4945,50 @@ tstate.trackTiming = function(remote, t)
 		end
 	end
 	tm.lastT = t
+end
+
+-- [ENH-5-LIFE] ANA-2.4: remote lifecycle tracker — method namecall
+-- destroy/clone pada remote instance (RemoteEvent/UnreliableRemoteEvent/
+-- RemoteFunction) dicatat FIFO di tstate.remoteLifecycle. Entry hard-ref
+-- instance secara SENGAJA: remote yang sudah destroyed tetap terbaca
+-- namanya & referensinya masih bisa di-fire via jalur getnil; cap FIFO
+-- (default 500) mencegah memory leak.
+tstate.trackRemoteLifecycle = function(remote, kind)
+	if type(kind) ~= "string" then return end
+	local list = tstate.remoteLifecycle
+	local cap = tstate.remoteLifecycleCap or 500
+	list[#list + 1] = {
+		type = kind,
+		remote = remote,
+		t = os.clock and os.clock() or 0,
+	}
+	if #list > cap then
+		table.remove(list, 1)
+	end
+end
+
+-- [ENH-5-RET] ANA-2.5: RemoteFunction return-type distribution. Read-only
+-- agregasi atas results yang sudah ada (results.error => "error",
+-- sukses => typeof(results[1])). Tidak mengubah data results.
+tstate.trackReturnType = function(remote, results)
+	if not tstate.remoteReturnTypes then return end
+	local rt = tstate.remoteReturnTypes[remote]
+	if not rt then
+		rt = { total = 0, byType = {} }
+		tstate.remoteReturnTypes[remote] = rt
+	end
+	rt.total = rt.total + 1
+	local key
+	if results and results.error ~= nil then
+		key = "error"
+	elseif results and results.n ~= nil and results.n > 0 and results[1] ~= nil then
+		key = typeof(results[1])
+	elseif results and results.n == 0 then
+		key = "noValue"
+	else
+		key = "nil"
+	end
+	rt.byType[key] = (rt.byType[key] or 0) + 1
 end
 tstate._percentile = function(sorted, p)
 	local m = #sorted
@@ -5097,8 +5205,12 @@ pcall(tstate._startIntegrityLoop)
 tstate.handler = function(self, method, args, results)
 -- [ENH-5] chokepoint: semua 4 call sites (namecall + 3 direct hooks)
 -- feed here. Trackers (schema/timing/caller) di-wire di bawah.
-	-- [ENH-5-ANA] trackers: schema + timing + caller. pcall-safe,
+	-- [ENH-5-ANA] trackers: schema + timing + capture, pcall-safe,
 	-- metadata-only (tidak ubah kebijakan log). deep dari args.deep.
+	-- [ENH-5-LIFE] note: method destroy/clone di-dispatch langsung di
+	-- namecall replacement (hook __namecall selalu terpasang, lihat
+	-- refreshBlockNamecall), tidak melewati handler ini — call sites
+	-- hanya mengirim fireserver/invokeserver/fire/invoke.
 	pcall(tstate.trackArgSchema, self, args)
 	pcall(tstate.trackTiming, self, os.clock and os.clock() or 0)
 	pcall(tstate.trackCaller, self, args and args.deep or nil)
@@ -5108,6 +5220,10 @@ tstate.handler = function(self, method, args, results)
 			tstate.addToList(true, self, args, results, "FireServer")
 		end
 	elseif method == "invokeserver" and isA(self, "RemoteFunction") then
+		-- [ENH-5-RET] return-type distribution untuk RemoteFunction
+		-- (chokepoint = satu titik wiring utk semua call site). Read-only:
+		-- hanya agregasi results, data tidak diubah.
+		pcall(tstate.trackReturnType, self, results)
 		if not table.find(BlockList, self) and not table.find(IgnoreList, self)
 			and not remoteMatchesArgRule(self, args, argIgnoreRules) then
 			tstate.addToList(false, self, args, results, "InvokeServer")
