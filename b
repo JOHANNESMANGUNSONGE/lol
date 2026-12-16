@@ -1,39 +1,3 @@
---[[
-	ArchelonSpy — REVISI PERBAIKAN & PENINGKATAN (2026-12-16)
-
-	PERBAIKAN BUG:
-	[FIX-SUBSKEY]     rule kondisi substring akhirnya bisa dihapus (key mentah vs label "/teks/").
-	[FIX-CLR2]        watcher DescendantAdded tidak lagi stale setelah "Clear logs" + re-enable.
-	[FIX-DISPATCH]    direct hook Bindable kini task.spawn+pcall — error addToList tidak
-	                  lagi bocor ke jalur :Fire/:Invoke game.
-	[FIX-IDSAFE]      elevasi identity (setidentity 7) pcall-safe + caching; executor yang
-	                  melempar error tidak lagi mematikan seluruh logging.
-	[FIX-BADPREV]     hookfunction yang tidak mengembalikan fungsi lama dipulihkan via
-	                  restorefunction (dulu: hook rusak = tiap FireServer error "call nil").
-	[FIX-UNSTACK]     mode unstack membandingkan ISI args (bukan referensi) — args identik
-	                  kini menumpuk di baris yang sama.
-	[FIX-COND-BLOCK]  rule Block per-arg ditegakkan di jalur namecall & direct hook Bindable.
-	[FIX-ASYNC-SCRIPT] script caller diambil dari deep ctx (env caller / getCallingScript
-	                  sinkron) — "Copy script path"/"Copy decompiled" kini berfungsi.
-	[FIX-PERF]        __newindex hook: cek termurah duluan (hot path DataModel).
-	[FIX-PCALL]       InvokeServer di tombol Execute/Run/Browser dibungkus pcall.
-	[FIX-PARITY]      bridge.clear() setara tombol Clear logs (spam stop, indeks reset).
-	[FIX-ADO-PCALL]   hook bypass Adonis dibungkus pcall.
-	[FIX-DEAD]        dead locals dihapus (scanFn, seen di Script Scanner).
-	[FIX-ITER]        35 iterasi "for k,v in t do" (generalized) -> pairs/ipairs
-	                  (kompatibel juga utk executor Lua 5.1 non-generalized).
-
-	PENINGKATAN REMOTE (lebih dalam & lebih andal):
-	[ENH-COND-IN]     Conditions (Ignore/Block per-arg) kini juga menyaring log traffic
-	                  INCOMING: OnClientEvent + OnClientInvoke.
-	[ENH-FIRESIG]     replay OnClientEvent dengan fallback getconnections saat firesignal
-	                  tidak tersedia (RunCode, Spam, bridge.replay).
-	[ENH-RET]         hasil tertangkap InvokeServer/OnClientInvoke (termasuk error) tampil
-	                  sebagai komentar di panel kode.
-
-	Semua perubahan bertanda komentar [FIX-*]/[ENH-*] di lokasinya masing-masing.
-]]
-
 local __lt = (function()
 	local globalEnv = (getgenv and getgenv()) or _G or {};
 	local sharedEnv = rawget(_G, "shared");
