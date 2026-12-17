@@ -1,39 +1,3 @@
---[[
-	ArchelonSpy — REVISI PERBAIKAN & PENINGKATAN (2026-12-16)
-
-	PERBAIKAN BUG:
-	[FIX-SUBSKEY]     rule kondisi substring akhirnya bisa dihapus (key mentah vs label "/teks/").
-	[FIX-CLR2]        watcher DescendantAdded tidak lagi stale setelah "Clear logs" + re-enable.
-	[FIX-DISPATCH]    direct hook Bindable kini task.spawn+pcall — error addToList tidak
-	                  lagi bocor ke jalur :Fire/:Invoke game.
-	[FIX-IDSAFE]      elevasi identity (setidentity 7) pcall-safe + caching; executor yang
-	                  melempar error tidak lagi mematikan seluruh logging.
-	[FIX-BADPREV]     hookfunction yang tidak mengembalikan fungsi lama dipulihkan via
-	                  restorefunction (dulu: hook rusak = tiap FireServer error "call nil").
-	[FIX-UNSTACK]     mode unstack membandingkan ISI args (bukan referensi) — args identik
-	                  kini menumpuk di baris yang sama.
-	[FIX-COND-BLOCK]  rule Block per-arg ditegakkan di jalur namecall & direct hook Bindable.
-	[FIX-ASYNC-SCRIPT] script caller diambil dari deep ctx (env caller / getCallingScript
-	                  sinkron) — "Copy script path"/"Copy decompiled" kini berfungsi.
-	[FIX-PERF]        __newindex hook: cek termurah duluan (hot path DataModel).
-	[FIX-PCALL]       InvokeServer di tombol Execute/Run/Browser dibungkus pcall.
-	[FIX-PARITY]      bridge.clear() setara tombol Clear logs (spam stop, indeks reset).
-	[FIX-ADO-PCALL]   hook bypass Adonis dibungkus pcall.
-	[FIX-DEAD]        dead locals dihapus (scanFn, seen di Script Scanner).
-	[FIX-ITER]        35 iterasi "for k,v in t do" (generalized) -> pairs/ipairs
-	                  (kompatibel juga utk executor Lua 5.1 non-generalized).
-
-	PENINGKATAN REMOTE (lebih dalam & lebih andal):
-	[ENH-COND-IN]     Conditions (Ignore/Block per-arg) kini juga menyaring log traffic
-	                  INCOMING: OnClientEvent + OnClientInvoke.
-	[ENH-FIRESIG]     replay OnClientEvent dengan fallback getconnections saat firesignal
-	                  tidak tersedia (RunCode, Spam, bridge.replay).
-	[ENH-RET]         hasil tertangkap InvokeServer/OnClientInvoke (termasuk error) tampil
-	                  sebagai komentar di panel kode.
-
-	Semua perubahan bertanda komentar [FIX-*]/[ENH-*] di lokasinya masing-masing.
-]]
-
 local __lt = (function()
 	local globalEnv = (getgenv and getgenv()) or _G or {};
 	local sharedEnv = rawget(_G, "shared");
@@ -231,8 +195,36 @@ end;
 
 local client = (ClonedService("Players")).LocalPlayer;
 local G = getgenv and getgenv() or _G;
-G.__aspy = G.__aspy or {};
-local tstate = G.__aspy;
+-- [FIX AD-5] primary key generik G._h — game yang scan getgenv() tidak
+-- lagi melihat nama spy obvious sebagai key utama. __aspy tetap alias
+-- (console access lama tetap jalan).
+-- Opt-in maksimal (stealth): set getgenv().hideObviousGenvKeys = true
+-- SEBELUM execute -> alias __aspy dihapus + bridge global ARCHELONSPY_*
+-- di-skip; akses console: getgenv()._h.api / getgenv()._a.
+-- Flag netral di getgenv ikut dibersihkan setelah dibaca.
+if rawget(G, "_h") == nil then
+	G._h = rawget(G, "__aspy") or {};
+end
+local tstate = G._h;
+if rawget(G, "hideObviousGenvKeys") == true then
+	tstate.hideObviousGenvKeys = true;
+end
+if tstate.hideObviousGenvKeys == true then
+	if rawget(G, "hideObviousGenvKeys") ~= nil then
+		G.hideObviousGenvKeys = nil;
+	end
+	if rawget(G, "__aspy") ~= nil then
+		G.__aspy = nil;
+	end
+else
+	G.__aspy = G._h; -- alias compat
+end
+-- [FIX AD-2] cache getnamecallmethod SEKALI (first-capture-wins): bila
+-- game mengganti global getnamecallmethod SETELAH kita load, namecall
+-- replacement tetap memanggil original via tstate._gncm.
+if type(tstate._gncm) ~= "function" and type(getnamecallmethod) == "function" then
+	tstate._gncm = getnamecallmethod;
+end
 tstate.RunService = ClonedService("RunService");
 -- [FIX U2-CAPS #6] Kapabilitas executor DIPISAH (jangan asumsikan satu API
 -- ada -> lainnya ada). Didefinisikan SETELAH tstate dan disimpan sebagai field
@@ -1165,9 +1157,43 @@ tstate.visBindables.baseInvoke = (function()
 	return ok and r or nil
 end)()
 local clone = game.Clone;
-local hookClone = clonefunction or function(fn)
+-- [FIX C1-2] fallback chain clonefunction -> newcclosure -> identity.
+-- newcclosure tetap menghasilkan C closure di executor tanpa clonefunction
+-- (hook TIDAK terlihat via islclosure); identity hanya upaya terakhir
+-- (hook = plain Lua function -> detectable — lihat probe C1-3 di bawah).
+local hookClone = clonefunction or newcclosure or function(fn)
 	return fn
 end;
+-- [FIX C1-3 / AD-1] verifikasi SEKALI saat load: probe hookClone harus
+-- menghasilkan C closure (iscclosure true / islclosure false). Kalau Lua
+-- closure -> SEMUA hook (namecall + 3 direct + 2 Bindable + __newindex)
+-- memakai hookClone -> semuanya DETECTABLE via
+-- islclosure(getrawmetatable(game).__namecall) -> warning keras. Ini tidak
+-- bisa di-fix dari sisi script: user harus ganti executor.
+-- (function-scope: tidak makan budget local main-chunk.)
+tstate._probeHookClone = function()
+	local okProbe, probe = pcall(hookClone, function() end)
+	local probeIsC = true
+	if not okProbe then
+		probeIsC = false
+	elseif type(probe) == "function" then
+		if type(iscclosure) == "function" then
+			probeIsC = (iscclosure(probe) == true)
+		elseif type(islclosure) == "function" then
+			probeIsC = (islclosure(probe) ~= true)
+		end
+	else
+		probeIsC = false
+	end
+	tstate.hookCloneIsCClosure = probeIsC
+	tstate.hookStealthOk = probeIsC
+	if not probeIsC then
+		warn("[ArchelonSpy] hooks are Lua closures — detectable via islclosure(). " ..
+			"An anti-cheat that inspects getrawmetatable(game).__namecall WILL detect the hook. " ..
+			"Use an executor with clonefunction or newcclosure support.")
+	end
+end
+tstate._probeHookClone()
 local function setMetatableReadonly(mt, readonly)
 	if type(setreadonly) == "function" then
 		setreadonly(mt, readonly)
@@ -1202,6 +1228,102 @@ local function safeCheckCaller()
 	end
 	local ok, result = pcall(checkcaller)
 	return ok and result or false
+end
+
+-- [FIX C1-4] jangan degrade senyap: tanpa checkcaller, safeCheckCaller()
+-- selalu false -> SEMUA call (termasuk game sendiri) masuk jalur log —
+-- overhead timing + stack capture per call. Warning sekali saat load agar
+-- user tahu (game dengan timing-based anti-cheat bisa flag).
+if type(checkcaller) ~= "function" then
+	warn("[ArchelonSpy] checkcaller not available — all remote calls (game + exploit) will be logged. " ..
+		"This adds timing overhead; a game with an anti-cheat timing detector could flag it.")
+end
+
+-- [FIX C2-10] tstate.pcallOld (default true): false -> old() dipanggil
+-- LANGSUNG tanpa pcall — frame pcall tidak terlihat di stack selama yield
+-- InvokeServer (vektor B7), dengan konsekuensi [DEEP-ERRPATH] hilang
+-- (error remote tidak tercatat sebagai metadata results.error).
+if tstate.pcallOld == nil then
+	tstate.pcallOld = true
+end
+
+-- [FIX C2-12] opsi queue dispatch: tstate.asyncDispatch = true ->
+-- handler diproses SATU coroutine background (drain queue) alih-alih
+-- task.spawn PER remote call (game yang menghitung coroutine/task.spawn
+-- per-call tidak melihat pola). Trade-off: log tampil dengan delay
+-- pendek (<= ~100ms). Default false = perilaku lama (task.spawn per call).
+-- Queue penuh -> fallback task.spawn (log tidak pernah di-drop).
+tstate.handlerQueue = tstate.handlerQueue or {}
+tstate.handlerQueueCap = tstate.handlerQueueCap or 512
+tstate.asyncDispatch = tstate.asyncDispatch == true
+tstate._dispatchHandler = function(fn)
+	if tstate.asyncDispatch then
+		local q = tstate.handlerQueue
+		if type(q) == "table" and #q < (tstate.handlerQueueCap or 512) then
+			q[#q + 1] = fn
+			return
+		end
+		-- queue penuh / tidak siap -> fallback spawn (jangan drop log)
+	end
+	task.spawn(function()
+		pcall(fn)
+	end)
+end
+tstate._startHandlerQueue = function()
+	if tstate._queueProcRunning then
+		return
+	end
+	tstate._queueProcRunning = true
+	pcall(function()
+		task.spawn(function()
+			while tstate._queueProcRunning do
+				local q = tstate.handlerQueue
+				if type(q) == "table" then
+					while #q > 0 do
+						local fn = table.remove(q, 1)
+						pcall(fn)
+					end
+				end
+				task.wait(0.1)
+			end
+		end)
+	end)
+end
+
+-- [FIX C2-15] opsi penyimpanan referensi old-hook direct. Default: field
+-- tstate (konsisten dgn semua reader — tstate = getgenv().__aspy).
+-- tstate.stealthRefStore = "shared" -> referensi old-hook disimpan di
+-- shared dengan key sesi (os.time) — game yang scan getgenv().__aspy
+-- tidak lagi menemukan oldFireServer/oldInvokeServer sbg bukti hook.
+-- Restore tetap jalan: tstate._refBox memegang box yang sama.
+if tstate.stealthRefStore ~= "shared" then
+	tstate.stealthRefStore = "tstate"
+end
+tstate._refSet = function(key, value)
+	if tstate.stealthRefStore == "shared" and type(shared) == "table" then
+		local box = tstate._refBox
+		if type(box) ~= "table" then
+			box = {}
+			tstate._refBox = box
+			pcall(function()
+				shared["__asp" .. tostring(os.time and os.time() or 0)] = box
+			end)
+		end
+		box[key] = value
+		tstate[key] = nil
+		return
+	end
+	tstate[key] = value
+end
+tstate._refGet = function(key)
+	if tstate.stealthRefStore == "shared" then
+		local box = tstate._refBox
+		if type(box) == "table" then
+			return box[key]
+		end
+		return nil
+	end
+	return tstate[key]
 end
 
 local function buildHookMetaMethodFallback()
@@ -1426,25 +1548,28 @@ local function findLiveMethodInstance(className)
 	end
 end
 
-local _tmpRemoteEvent = Instance.new("RemoteEvent")
-local _tmpRemoteFunction = Instance.new("RemoteFunction")
-local _tmpUnreliableRemoteEvent
-pcall(function()
-	_tmpUnreliableRemoteEvent = Instance.new("UnreliableRemoteEvent")
-end)
-local liveRemoteEvent = findLiveMethodInstance("RemoteEvent") or _tmpRemoteEvent
-local liveRemoteFunction = findLiveMethodInstance("RemoteFunction") or _tmpRemoteFunction
-local liveUnreliableRemoteEvent = findLiveMethodInstance("UnreliableRemoteEvent") or _tmpUnreliableRemoteEvent
-local baseFireServer = liveRemoteEvent.FireServer
-local baseInvokeServer = liveRemoteFunction.InvokeServer
-local baseUnreliableFireServer = liveUnreliableRemoteEvent and liveUnreliableRemoteEvent.FireServer or nil
+-- [R1-TMP] instance sementara kini LAZY: hanya dibuat bila game tidak
+-- punya instance hidup kelas tsb (game tanpa remote sama sekali).
+-- Dulu 2-3 tmp instance SELALU dibuat lalu di-destroy tiap startup.
+-- Method diekstrak SEBELUM Destroy — referensi method tetap valid.
+local function baseMethodOf(className, methodName)
+	local inst = findLiveMethodInstance(className)
+	if not inst then
+		local okTmp, tmp = pcall(Instance.new, className)
+		if not okTmp then
+			return nil
+		end
+		local method = tmp[methodName]
+		tmp:Destroy()
+		return method
+	end
+	return inst[methodName]
+end
+local baseFireServer = baseMethodOf("RemoteEvent", "FireServer")
+local baseInvokeServer = baseMethodOf("RemoteFunction", "InvokeServer")
+local baseUnreliableFireServer = baseMethodOf("UnreliableRemoteEvent", "FireServer")
 if baseUnreliableFireServer == baseFireServer then
 	baseUnreliableFireServer = nil
-end
-_tmpRemoteEvent:Destroy()
-_tmpRemoteFunction:Destroy()
-if _tmpUnreliableRemoteEvent then
-	_tmpUnreliableRemoteEvent:Destroy()
 end
 
 tstate.namecallHooked = false
@@ -1453,6 +1578,57 @@ tstate.namecallMode = nil
 tstate.namecallTarget = nil
 tstate.namecallLoggingRequired = false
 tstate.directColonSupported = nil
+
+-- [FIX AD-7] opt-in auto-block remote anti-cheat — DEFAULT OFF (risiko
+-- false positive: remote game legit bernama "report"/"verify" bisa
+-- ke-block). Kontrol:
+--   tstate.anticheatMode = "off" | "warn" | "block"   (default "off")
+--   tstate.autoBlockAnticheat = true  (= alias utk mode "block")
+-- "warn"  = log saja (results.blocked = "anticheat-warn"), call tetap
+--           di-forward — tidak memutus perilaku game.
+-- "block" = remote match pattern -> return nil + log
+--           (results.blocked = "anticheat") — game tidak bisa lapor.
+-- Pattern match per-remote di-CACHE (weak-key) — bukan per call.
+tstate.autoBlockAnticheat = (tstate.autoBlockAnticheat == true)
+if tstate.anticheatMode == nil then
+	tstate.anticheatMode = "off"
+end
+tstate.anticheatPatterns = tstate.anticheatPatterns or {
+	"kick", "ban", "flag", "report", "detect", "exploit",
+	"anticheat", "cheat", "violation", "monitor", "suspicious",
+	"verify", "trust",
+}
+tstate._anticheatSuspectCache = tstate._anticheatSuspectCache
+	or setmetatable({}, { __mode = "k" })
+-- _isSuspectAnticheat(remote): remote.Name ATAU full path match salah satu
+-- pattern (case-insensitive, plain find). Hasil di-cache per-remote.
+tstate._isSuspectAnticheat = function(remote)
+	if typeof(remote) ~= "Instance" then
+		return false
+	end
+	local cache = tstate._anticheatSuspectCache
+	if type(cache) ~= "table" then
+		return false
+	end
+	local hit = cache[remote]
+	if hit ~= nil then
+		return hit
+	end
+	local suspect = false
+	local nameOk, name = pcall(function()
+		return remote.Name
+	end)
+	local pathOk, path = pcall(GetFullPathOfAnInstance, remote)
+	local hay = ((nameOk and name or "") .. " " .. (pathOk and path or "")):lower()
+	for _, pat in ipairs(tstate.anticheatPatterns) do
+		if pat and hay:find(pat, 1, true) then
+			suspect = true
+			break
+		end
+	end
+	cache[remote] = suspect
+	return suspect
+end
 
 local function probeDirectNamecall()
 	if type(hookFunction) ~= "function" or type(baseFireServer) ~= "function" then
@@ -1525,12 +1701,20 @@ local function installNamecall(allowMetaFallback)
 	if type(getnamecallmethod) ~= "function" then
 		return false
 	end
+	-- [FIX C1-6/AD-2] cache reference getnamecallmethod SEKALI (first-capture-
+	-- wins via tstate._gncm — capture utama di awal file): global lookup tiap
+	-- call bisa di-intercept game yang mengganti global SETELAH kita load;
+	-- via cache kita tetap memanggil original.
+	if type(tstate._gncm) ~= "function" then
+		tstate._gncm = getnamecallmethod
+	end
+	local _gncm = tstate._gncm
 
 	local old
 	local target
 	local mode
 	local replacement = hookClone(function(self, ...)
-		local method = ((getnamecallmethod and getnamecallmethod()) or ""):lower()
+		local method = ((_gncm and _gncm()) or ""):lower()
 		-- [ENH-5-LIFE] method namecall destroy/clone pada remote instance
 		-- -> lifecycle tracking (state-only). Dispatch tSTATE (bukan local
 		-- isRemoteInstance: closure ini dideklarasikan SEBELUM local itu
@@ -1549,7 +1733,11 @@ local function installNamecall(allowMetaFallback)
 				end
 			end)
 		end
-			if tstate.enabled and not safeCheckCaller() and typeof(self) == "Instance" then
+			-- [FIX AD-3] urutan cek di-reorder: enabled -> typeof(self) ->
+			-- safeCheckCaller(). typeof = paling murah; safeCheckCaller =
+			-- pcall (mahal). Mayoritas namecall game = bukan remote ->
+			-- shortcut cepat utk non-Instance. HANYA urutan — behavior sama.
+			if tstate.enabled and typeof(self) == "Instance" and not safeCheckCaller() then
 			local className = self.ClassName
 			-- [ENH-5-MON12] Bindable:Fire/Invoke kini di-capture via namecall
 			-- bila direct Bindable hook tidak covering (dedup via
@@ -1564,17 +1752,37 @@ local function installNamecall(allowMetaFallback)
 				if table.find(BlockList, self) then
 					return nil
 				end
-				local args = table.pack(...)
-				-- [FIX-COND-BLOCK] rule Conditions "Block" per-arg kini juga
-				-- ditegakkan di jalur namecall — dulu hanya di 3 direct hook,
-				-- sehingga executor TANPA hookfunction tidak pernah memblokir
-				-- berdasarkan isi arg (panel Conditions tidak berefek di sana).
-				-- Dispatch via tstate: closure ini dideklarasikan SEBELUM local
-				-- remoteMatchesArgRule lexically visible (pola yang sama dengan
-				-- tstate.isRemoteInstanceCheck di atas) — lookup global = nil.
-				if tstate._remoteMatchesArgRule
-					and tstate._remoteMatchesArgRule(self, args, argBlockRules) then
-					return nil
+				-- [FIX AD-7] opt-in auto-block remote anti-cheat (default
+				-- "off"): cek SETELAH BlockList (block eksplisit user tetap
+				-- didahulukan) dan SEBELUM fast-path directCovered (agar
+				-- tetap dieksekusi walau direct hook covering logging).
+				-- "block" -> return nil (game tidak bisa lapor);
+				-- "warn"   -> marker log (results.blocked) lalu forward ke
+				--             old — perilaku game tidak berubah.
+				-- Catatan celah (sama dgn stealth): hanya jalur :Namecall —
+				-- dot-call (pcall(remote.FireServer, ...)) lewat direct hook.
+				local acMode = tstate.anticheatMode
+				local acActive = (acMode == "warn" or acMode == "block")
+					or (tstate.autoBlockAnticheat == true)
+				if acActive
+					and tstate._isSuspectAnticheat and tstate._isSuspectAnticheat(self) then
+					if acMode ~= "warn" and acMode ~= "block" then
+						acMode = "block" -- tstate.autoBlockAnticheat == true ≡ "block"
+					end
+					local acArgs = table.pack(...)
+					local acResults = { n = 0 }
+					acResults.blocked = (acMode == "warn") and "anticheat-warn" or "anticheat"
+					if tstate.handler then
+						tstate._dispatchHandler(function()
+							return tstate.handler(self, method, acArgs, acResults)
+						end)
+					end
+					if acMode == "block" then
+						return nil
+					end
+					-- "warn": marker log terkirim; forward ke old langsung
+					-- (skip pipeline logging normal — tidak double-log).
+					return old(self, ...)
 				end
 				-- [FIX TS-HOOK] namecallLoggingRequired OR (deep+handler) -> capture.
 				-- Tanpa ini, flag tak pernah di-set -> DeepTrace selalu kosong.
@@ -1586,10 +1794,40 @@ local function installNamecall(allowMetaFallback)
 						and ((className == "RemoteEvent" and directHookState.fireServer)
 							or (className == "UnreliableRemoteEvent" and directHookState.unreliableFireServer)))
 					or (method == "invokeserver" and directHookState.invokeServer))
-				local shouldLog = not directCovered
-					and (tstate.namecallLoggingRequired
-						or (deepCapture and tstate.handler ~= nil))
+				-- [FIX C1-5] FAST-PATH: hook direct terverifikasi covering untuk
+				-- metode ini (logging + blocking + mutation ditangani direct
+				-- hook) -> namecall hanya forward ke old — TANPA table.pack
+				-- (hemat alokasi per call, ~30% saat game fire remote normal).
+				if directCovered then
+					return old(self, ...)
+				end
+				local shouldLog = tstate.namecallLoggingRequired
+					or (deepCapture and tstate.handler ~= nil)
+				-- [FIX C1-5] args LAZY: table.pack hanya bila perlu — cek rule
+				-- Block per-arg (argBlockRules keyed by Instance -> lookup O(1)
+				-- `argBlockRules[self]`; remote tanpa rule tidak perlu pack),
+				-- atau saat memang akan log.
+				-- [FIX-COND-BLOCK] rule Conditions "Block" per-arg kini juga
+				-- ditegakkan di jalur namecall — dulu hanya di 3 direct hook,
+				-- sehingga executor TANPA hookfunction tidak pernah memblokir
+				-- berdasarkan isi arg (panel Conditions tidak berefek di sana).
+				-- Dispatch via tstate: closure ini dideklarasikan SEBELUM local
+				-- remoteMatchesArgRule lexically visible (pola yang sama dengan
+				-- tstate.isRemoteInstanceCheck di atas) — lookup global = nil.
+				local args
+				if argBlockRules[self] ~= nil then
+					args = table.pack(...)
+					if tstate._remoteMatchesArgRule
+						and tstate._remoteMatchesArgRule(self, args, argBlockRules) then
+						return nil
+					end
+				end
 				if shouldLog then
+					-- [FIX C2-11] latency accounting — tstate.hookLatency
+					-- {count,total,max}; avg = total/count. avg > ~1ms =
+					-- timing-probe anti-cheat (vektor B5) bisa flag.
+					local lat0 = os.clock()
+					args = args or table.pack(...)
 					local deep
 					if deepCapture then
 						local okD, d = pcall(captureDeepContext)
@@ -1598,41 +1836,64 @@ local function installNamecall(allowMetaFallback)
 							args.deep = d
 						end
 					end
-						-- [MUT-WIRE] mutation: apply rules caller SEBELUM old()
-						-- dipanggil — perubahan upvalue/constant aktif saat
-						-- remote dieksekusi (arahan timing). Master switch
-						-- OFF -> no-op; rules tetap tersimpan. deep nil saat
-						-- deepCapture off (mutation butuh ctx.caller).
-						pcall(tstate._applyMutationRules, deep)
+					-- [MUT-WIRE] mutation: apply rules caller SEBELUM old()
+					-- dipanggil — perubahan upvalue/constant aktif saat
+					-- remote dieksekusi (arahan timing). Master switch
+					-- OFF -> no-op; rules tetap tersimpan. deep nil saat
+					-- deepCapture off (mutation butuh ctx.caller).
+					pcall(tstate._applyMutationRules, deep)
+					-- [FIX C2-10] tstate.pcallOld (default true): false ->
+					-- old() LANGSUNG tanpa pcall (frame pcall tidak terlihat
+					-- di stack selama yield InvokeServer — vektor B7) dengan
+					-- konsekuensi [DEEP-ERRPATH] hilang (error tidak tercatat
+					-- sbg metadata, langsung propagate natural).
 					-- [DEEP-ERRPATH] log juga jalur ERROR: bila old throw (mis.
 					-- InvokeServer timeout / error dari server), dulu log hilang
-					-- total. pcall -> error jadi metadata results.error -> rethrow (perilaku
-					-- caller game tetap sama).
-					local packed = table.pack(pcall(old, self, ...))
+					-- total. pcall -> error jadi metadata results.error -> rethrow
+					-- (perilaku caller game tetap sama).
 					local results
-					if packed[1] then
-						results = table.pack(table.unpack(packed, 2, packed.n))
+					local rethrow
+					if tstate.pcallOld == false then
+						results = table.pack(old(self, ...))
 					else
-						-- [DEEP-ERRPATH] error = METADATA, bukan return value —
-						-- remote yang throw tidak "mengembalikan" string error.
-						results = table.pack()
-						results.error = tostring(packed[2])
+						local packed = table.pack(pcall(old, self, ...))
+						if packed[1] then
+							results = table.pack(table.unpack(packed, 2, packed.n))
+						else
+							-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+							-- remote yang throw tidak "mengembalikan" string error.
+							results = table.pack()
+							results.error = tostring(packed[2])
+							rethrow = packed[2]
+						end
 					end
 					-- [ENH-5-MON12] Bindable namecall route ke visBindableHandler
 					-- (sama dgn direct Bindable hook), BUKAN tstate.handler
 					-- (tstate.handler hanya RemoteEvent/Function). Pola
 					-- deep+handler tetap dipakai sbg trigger capture.
+					-- [FIX C2-12] dispatch via tstate._dispatchHandler: default
+					-- task.spawn per call (perilaku lama); tstate.asyncDispatch =
+					-- true -> satu coroutine drain queue (spawn count minimal).
 					if (method == "fire" or method == "invoke") and tstate.visBindableHandler then
-						task.spawn(function()
-							pcall(tstate.visBindableHandler, self, method, args, results)
+						tstate._dispatchHandler(function()
+							return tstate.visBindableHandler(self, method, args, results)
 						end)
 					elseif tstate.handler then
-						task.spawn(function()
-							pcall(tstate.handler, self, method, args, results)
+						tstate._dispatchHandler(function()
+							return tstate.handler(self, method, args, results)
 						end)
 					end
-					if not packed[1] then
-						error(packed[2], 0)
+					local HL = tstate.hookLatency
+					if HL then
+						local dt = os.clock() - lat0
+						HL.count = HL.count + 1
+						HL.total = HL.total + dt
+						if dt > HL.max then
+							HL.max = dt
+						end
+					end
+					if rethrow ~= nil then
+						error(rethrow, 0)
 					end
 					return table.unpack(results, 1, results.n)
 				end
@@ -1729,118 +1990,11 @@ end
 		return uninstallNamecall(false)
 	end
 
-local function resolveAdonisEnv()
-	local gc = getgc or (debug and debug.getgc)
-	local hookf = hookfunction
-	local env = getrenv
-	local dbgInfo = (env and env().debug and env().debug.info) or (debug and debug.info)
-	local newcc = newcclosure or function(fn)
-		return fn
-	end
-	local typeOf = typeof or function(value)
-		return type(value)
-	end
-	return gc, hookf, env, dbgInfo, newcc, typeOf
-end
+-- [R1-DEAD] rantai Adonis legacy dihapus di Putaran 1:
+-- resolveAdonisEnv / detectAdonis / bypassAdonis / runAdonisBypass.
+-- Keempatnya tidak pernah dipanggil (bypass generik hidup di
+-- tstate.runGenericBypass, lihat BYPASS-3.2 di bawah).
 
-local function detectAdonis()
-	local gc, hookf, env, dbgInfo, _, typeOf = resolveAdonisEnv()
-	if not (gc and hookf and env and dbgInfo) then
-		return false
-	end
-	-- [ENH-6-ENVFAST] fast-path: scan getrenv() dulu (env game — jauh lebih
-	-- kecil & akurat dari GC penuh; framework yang di-load di game env
-	-- pasti terlihat di sini). Pattern SAMA dengan GC scan di bawah —
-	-- deepening jalur akses, bukan scope. Hit -> langsung true (skip GC
-	-- scan). Miss -> GC scan lama tetap jalan (env scan bisa miss
-	-- framework yang di-load lokal di script, bukan di env game).
-	-- getrenv TIDAK di-hook (risiko detection) — read-only detection.
-	tstate.capGetrenv = (type(getrenv) == "function")
-	if tstate.capGetrenv then
-		local okEnv, genv = pcall(getrenv)
-		if okEnv and type(genv) == "table" then
-			for _, value in pairs(genv) do
-				if typeOf(value) == "table" then
-					local hasDetected = typeOf(rawget(value, "Detected")) == "function"
-					local hasKill = typeOf(rawget(value, "Kill")) == "function"
-					local hasVars = rawget(value, "Variables") ~= nil
-					local hasProcess = rawget(value, "Process") ~= nil
-					if hasDetected or (hasKill and hasVars and hasProcess) then
-						return true
-					end
-				end
-			end
-		end
-	end
-	for _, value in ipairs(gc(true)) do -- [FIX TS-ADO-1] was: for _, value in gc(true) do
-		if typeOf(value) == "table" then
-			local hasDetected = typeOf(rawget(value, "Detected")) == "function"
-			local hasKill = typeOf(rawget(value, "Kill")) == "function"
-			local hasVars = rawget(value, "Variables") ~= nil
-			local hasProcess = rawget(value, "Process") ~= nil
-			if hasDetected or (hasKill and hasVars and hasProcess) then
-				return true
-			end
-		end
-	end
-	return false
-end
-
-local function bypassAdonis()
-	local gc, hookf, env, dbgInfo, newcc, typeOf = resolveAdonisEnv()
-	if not (gc and hookf and env and dbgInfo) then
-		return false
-	end
-	local DetectedMeth, KillMeth
-	for _, value in ipairs(gc(true)) do -- [FIX TS-ADO-2] was: for _, value in gc(true) do
-		if typeOf(value) == "table" then
-			local detected = rawget(value, "Detected")
-			local kill = rawget(value, "Kill")
-			if typeOf(detected) == "function" and not DetectedMeth then
-				DetectedMeth = detected
-				-- [FIX TS-ADO-3] dead no-op branch removed
-				-- [FIX-ADO-PCALL] hook tanpa pcall: error dari hookf (fungsi
-				-- protected / executor restrict) dulu bocor ke pemanggil
-				-- bypassAdonis & mematikan seluruh bypass.
-				pcall(hookf, DetectedMeth, function(methodName, methodFunc)
-					return true
-				end)
-			end
-			if rawget(value, "Variables") and rawget(value, "Process") and typeOf(kill) == "function" and not KillMeth then
-				KillMeth = kill
-				-- [FIX-ADO-PCALL] sama — hasil hookf tidak dipakai, pcall saja.
-				pcall(hookf, KillMeth, function(killFunc) end)
-			end
-			if DetectedMeth and KillMeth then
-				break
-			end
-		end
-	end
-	if DetectedMeth and dbgInfo then
-		-- [FIX-ADO-PCALL] bungkus hook — kegagalan hookfunction di sini
-		-- dulu menggagalkan seluruh bypassAdonis.
-		pcall(function()
-			local old
-			old = hookf(dbgInfo, newcc(function(...)
-				local functionName = ...
-				if functionName == DetectedMeth then
-					return coroutine.yield(coroutine.running())
-				end
-				return old(...)
-			end))
-		end)
-	end
-	return DetectedMeth ~= nil
-end
-
-local function runAdonisBypass()
-	if tstate.adonisBypassed then
-		return
-	end
-	if detectAdonis() and bypassAdonis() then
-		tstate.adonisBypassed = true
-	end
-end
 local ArchelonSpyGUI = Instance.new("ScreenGui");
 local mainFrame = Instance.new("Frame");
 local Header = Instance.new("Frame");
@@ -2325,7 +2479,7 @@ MCPBadge.BackgroundColor3 = colorSettings.Main.MainBackgroundColor
 MCPBadge.BorderColor3 = colorSettings.MainButtons.BorderColor
 MCPBadge.ZIndex = 12
 MCPBadge.Font = Enum.Font.SourceSans
-MCPBadge.Text = "MCP: ..."
+MCPBadge.Text = "API: ..."
 MCPBadge.TextColor3 = Color3.fromRGB(250, 251, 255)
 MCPBadge.TextSize = 13
 MCPBadge.Visible = false
@@ -2823,7 +2977,7 @@ MCPPanelTitle.BorderColor3 = colorSettings.Main.HeaderColor
 MCPPanelTitle.Size = UDim2.new(0, 553, 0, 26)
 MCPPanelTitle.ZIndex = 41
 MCPPanelTitle.Font = Enum.Font.SourceSans
-MCPPanelTitle.Text = "MCP Bridge Activity"
+MCPPanelTitle.Text = "Internal API Activity"
 MCPPanelTitle.TextColor3 = colorSettings.Main.HeaderTextColor
 MCPPanelTitle.TextSize = 17
 local MCPClose = Instance.new("TextButton")
@@ -4009,9 +4163,13 @@ end
 local function enableIncomingHooks()
 	setClientEventLogging(true)
 	initClientInvokeLogging()
-	if not tstate.newIndexHooked and hookMetaMethod then
+	-- [FIX AD-4] stealth mode: pemasangan hook __newindex di-skip saat
+	-- stealth (namecall only — 1 permukaan hook).
+	-- [FIX AD-1] replacement dibungkus hookClone (C closure di executor
+	-- yang mendukung) — konsisten dengan namecall + 3 direct + 2 Bindable.
+	if not tstate.newIndexHooked and hookMetaMethod and not tstate.stealthMode then
 		local oldNewIndex
-		local ok, previous = pcall(hookMetaMethod, game, "__newindex", function(self, k, v)
+		local ok, previous = pcall(hookMetaMethod, game, "__newindex", hookClone(function(self, k, v)
 			-- [FIX-PERF] cek termurah duluan: k == "OnClientInvoke" (string
 			-- compare) sebelum typeof/IsA — __newindex game adalah hot path
 			-- (dipanggil utk SETIAP property assignment di DataModel).
@@ -4022,7 +4180,7 @@ local function enableIncomingHooks()
 				return oldNewIndex(self, k, wrapOnClientInvokeCallback(self, v))
 			end
 			return oldNewIndex(self, k, v)
-		end)
+		end))
 		if ok and previous then
 			oldNewIndex = previous
 			tstate.newIndexHooked = true
@@ -4323,7 +4481,8 @@ Clear.MouseButton1Click:Connect(function()
 	argBlockRules = {};
 	argIgnoreRules = {};
 	tstate.visDeepBadges = nil;
-	tstate.namecallLoggingRequired = tstate.directColonSupported ~= true;
+	-- [FIX C2-8] stealth: direct hook TIDAK dipasang -> namecall wajib log.
+	tstate.namecallLoggingRequired = (tstate.directColonSupported ~= true) or tstate.stealthMode;
 	-- [FIX-CLR] reset seleksi + hentikan spam — selaras dengan bridge.clear()
 	lookingAt = nil;
 	lookingAtArgs = nil;
@@ -4802,16 +4961,29 @@ local function refreshDeepPanel()
 	DeepListScroll.CanvasSize = UDim2.new(0, 0, 0, n + 12)
 	DeepStatus.Text = string.format("call #%s | ctx: %s  |  %d upv  %d cons  %d loc", tostring(tstate.visLookingAtCallIdx or "last"), tostring(ctx.status or (ctx.ok and "OK" or "FAIL")), ctx.upvalues and #ctx.upvalues or 0, ctx.constants and #ctx.constants or 0, ctx.locals and #ctx.locals or 0)
 end
-DeepBtn.MouseButton1Click:Connect(function()
-	if not lookingAt then
-		ButtonEffect(DeepBtn, "No remote")
-		return
+-- [SR-16] Script Reader consolidation: DeepBtn kini tombol TUNGGAL
+-- "Script Reader" — membuka container konsolidasi (4 section), bukan lagi
+-- hanya Deep Trace. Tab default: CALLER CONTEXT bila ada remote terpilih,
+-- GAME SCRIPTS bila belum (section itu tidak butuh remote terpilih).
+tstate._deepOpen = function()
+	if lookingAt then
+		DeepSubtitle.Text = "caller context of " .. tostring(lookingAt.Name)
+	else
+		DeepSubtitle.Text = "caller context — select a remote first"
 	end
-	DeepSubtitle.Text = "caller context of " .. tostring(lookingAt.Name)
 	InfoFrame.Visible = false
 	DeepTraceFrame.Visible = true
 	deepSetPill(deepPillMode)
 	refreshDeepPanel()
+end
+DeepBtn.Text = "Script Reader"
+DeepBtn.MouseButton1Click:Connect(function()
+	if type(tstate.visOpenScriptReader) == "function" then
+		tstate.visOpenScriptReader(lookingAt and "ctx" or "scripts")
+	else
+		-- container belum dibangun (partial load) — fallback perilaku lama.
+		tstate._deepOpen()
+	end
 end)
 DeepClose.MouseButton1Click:Connect(function()
 	DeepTraceFrame.Visible = false
@@ -4894,12 +5066,12 @@ local function showCallsForRemote(remote, idx, button)
 		rp.TextSize = 14
 		rp.Parent = btn
 		rp.MouseButton1Click:Connect(function()
-			local bridge = tstate.mcp
+			local bridge = tstate.api or tstate.mcp -- [FIX C4-17] alias API dulu
 			if type(bridge) == "table" and type(bridge.replay) == "function" then
 				local res = bridge.replay(idx, i, 1)
 				ButtonEffect(btn, res and res.ok and "Replayed!" or "Replay fail")
 			else
-				ButtonEffect(btn, "No MCP")
+				ButtonEffect(btn, "No API")
 			end
 		end)
 		btn.MouseButton1Click:Connect(function()
@@ -5387,10 +5559,29 @@ table.insert(tstate.infraConnections, mouse.KeyDown:Connect(function(key)
 		ArchelonSpyGUI.Enabled = not ArchelonSpyGUI.Enabled;
 	end;
 end));
-if tstate.directColonSupported == nil then
-	tstate.directColonSupported = probeDirectNamecall()
+-- [FIX C2-8] STEALTH MODE (default OFF): tstate.stealthMode = true sebelum
+-- eksekusi (atau runtime via tstate.setStealthMode(true)) -> HANYA hook
+-- __namecall yang dipasang; 3 direct hook + 2 Bindable hook + __newindex
+-- di-skip (1 permukaan hook vs 7). Trade-off: logging pindah otomatis ke
+-- namecall (directHookState.* tetap false -> directCovered false);
+-- dot-call remote TIDAK ter-cover (documented trade-off stealth).
+if tstate.stealthMode == nil then
+	tstate.stealthMode = false
 end
-tstate.namecallLoggingRequired = tstate.directColonSupported ~= true
+if tstate.directColonSupported == nil then
+	-- [FIX C2-8] stealth: SKIP probe direct (hook transien + restore) —
+	-- permukaan hook minimal; hasil probe tak relevan (directHookState.*
+	-- tetap false -> directCovered selalu false di namecall wrapper).
+	tstate.directColonSupported = (not tstate.stealthMode) and probeDirectNamecall() or false
+end
+-- [FIX C2-8] dalam stealth direct hook TIDAK dipasang — namecall wajib
+-- logging TANPA melihat hasil probe (directColonSupported dipaksa false).
+tstate.namecallLoggingRequired = (tstate.directColonSupported ~= true) or tstate.stealthMode
+-- [FIX AD-4] direct hook install di-extract jadi fungsi REUSABLE: dipakai
+-- saat load (bila tidak stealth) DAN saat tstate.setStealthMode(false)
+-- memasang ulang — tidak duplikat kode. Guard per-hook (directHookState.*)
+-- membuatnya idempoten (aman dipanggil berkali-kali).
+tstate.installDirectHooks = function()
 if not directHookState.fireServer and hookFunction then
 	local oldFireServer
 	local hookedFireServer = hookClone(function(self, ...)
@@ -5398,6 +5589,9 @@ if not directHookState.fireServer and hookFunction then
 			if table.find(BlockList, self) then
 				return
 			end
+			-- [FIX C2-11] latency accounting — mulai setelah block check
+			-- (call yang di-block tidak menambah statistik; lihat namecall).
+			local lat0 = os.clock()
 			local args = table.pack(...)
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return
@@ -5419,28 +5613,48 @@ if not directHookState.fireServer and hookFunction then
 			-- (directCovered) — tanpa wire ini mutation diam-diam
 			-- mati. Timing sama: sebelum old dipanggil (arahan).
 			pcall(tstate._applyMutationRules, deep)
+			-- [FIX C2-10] tstate.pcallOld (default true): false -> old()
+			-- LANGSUNG tanpa pcall — frame pcall tidak terlihat di stack
+			-- selama yield (vektor B7); konsekuensi [DEEP-ERRPATH] hilang.
 			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
 			-- installNamecall) — error disimpan sbg metadata results.error.
-			local packed = table.pack(pcall(oldFireServer, self, ...))
 			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
+			local rethrow
+			if tstate.pcallOld == false then
+				results = table.pack(oldFireServer(self, ...))
 			else
-				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
-				-- remote yang throw tidak "mengembalikan" string error.
-				results = table.pack()
-				results.error = tostring(packed[2])
+				local packed = table.pack(pcall(oldFireServer, self, ...))
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+					rethrow = packed[2]
+				end
 			end
 			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
-				task.spawn(function()
-					pcall(tstate.handler, self, "fireserver", args, results)
+				-- [FIX C2-12] dispatch via tstate._dispatchHandler (default
+				-- task.spawn per call; asyncDispatch=true -> queue + 1 coroutine).
+				tstate._dispatchHandler(function()
+					return tstate.handler(self, "fireserver", args, results)
 				end)
 			end
-			if not packed[1] then
-				error(packed[2], 0)
+			local HL = tstate.hookLatency
+			if HL then
+				local dt = os.clock() - lat0
+				HL.count = HL.count + 1
+				HL.total = HL.total + dt
+				if dt > HL.max then
+					HL.max = dt
+				end
+			end
+			if rethrow ~= nil then
+				error(rethrow, 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -5449,7 +5663,11 @@ if not directHookState.fireServer and hookFunction then
 	local ok, previous = pcall(hookFunction, baseFireServer, hookedFireServer)
 	if ok and type(previous) == "function" then
 		oldFireServer = previous
-		tstate.oldFireServer = tstate.oldFireServer or previous
+		-- [FIX C2-15] referensi old-hook via accessor (default tstate;
+		-- stealthRefStore="shared" -> pindah ke shared, jauh dari getgenv scan).
+		if tstate._refGet("oldFireServer") == nil then
+			tstate._refSet("oldFireServer", previous)
+		end
 		directHookState.fireServer = true
 	elseif ok and type(restoreFunction) == "function" then
 		-- [FIX-BADPREV] hook terpasang TANPA referensi fungsi lama (return
@@ -5465,6 +5683,8 @@ if not directHookState.unreliableFireServer and hookFunction and type(baseUnreli
 			if table.find(BlockList, self) then
 				return
 			end
+			-- [FIX C2-11] latency accounting (lihat hookedFireServer).
+			local lat0 = os.clock()
 			local args = table.pack(...)
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return
@@ -5482,28 +5702,47 @@ if not directHookState.unreliableFireServer and hookFunction and type(baseUnreli
 			-- (directCovered) — tanpa wire ini mutation diam-diam
 			-- mati. Timing sama: sebelum old dipanggil (arahan).
 			pcall(tstate._applyMutationRules, deep)
+			-- [FIX C2-10] tstate.pcallOld (default true): false -> old()
+			-- LANGSUNG tanpa pcall — frame pcall tidak terlihat selama
+			-- yield (vektor B7); konsekuensi [DEEP-ERRPATH] hilang.
 			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
 			-- installNamecall) — error disimpan sbg metadata results.error.
-			local packed = table.pack(pcall(oldUnreliableFireServer, self, ...))
 			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
+			local rethrow
+			if tstate.pcallOld == false then
+				results = table.pack(oldUnreliableFireServer(self, ...))
 			else
-				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
-				-- remote yang throw tidak "mengembalikan" string error.
-				results = table.pack()
-				results.error = tostring(packed[2])
+				local packed = table.pack(pcall(oldUnreliableFireServer, self, ...))
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+					rethrow = packed[2]
+				end
 			end
 			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
-				task.spawn(function()
-					pcall(tstate.handler, self, "fireserver", args, results)
+				-- [FIX C2-12] dispatch via tstate._dispatchHandler.
+				tstate._dispatchHandler(function()
+					return tstate.handler(self, "fireserver", args, results)
 				end)
 			end
-			if not packed[1] then
-				error(packed[2], 0)
+			local HL = tstate.hookLatency
+			if HL then
+				local dt = os.clock() - lat0
+				HL.count = HL.count + 1
+				HL.total = HL.total + dt
+				if dt > HL.max then
+					HL.max = dt
+				end
+			end
+			if rethrow ~= nil then
+				error(rethrow, 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -5512,7 +5751,10 @@ if not directHookState.unreliableFireServer and hookFunction and type(baseUnreli
 	local ok, previous = pcall(hookFunction, baseUnreliableFireServer, hookedUnreliableFireServer)
 	if ok and type(previous) == "function" then
 		oldUnreliableFireServer = previous
-		tstate.oldUnreliableFireServer = tstate.oldUnreliableFireServer or previous
+		-- [FIX C2-15] referensi old-hook via accessor (default tstate).
+		if tstate._refGet("oldUnreliableFireServer") == nil then
+			tstate._refSet("oldUnreliableFireServer", previous)
+		end
 		directHookState.unreliableFireServer = true
 	elseif ok and type(restoreFunction) == "function" then
 		-- [FIX-BADPREV] lihat hookedFireServer — pulihkan hook rusak.
@@ -5526,6 +5768,8 @@ if not directHookState.invokeServer and hookFunction then
 			if table.find(BlockList, self) then
 				return nil
 			end
+			-- [FIX C2-11] latency accounting (lihat hookedFireServer).
+			local lat0 = os.clock()
 			local args = table.pack(...)
 			if remoteMatchesArgRule(self, args, argBlockRules) then
 				return nil
@@ -5543,28 +5787,48 @@ if not directHookState.invokeServer and hookFunction then
 			-- (directCovered) — tanpa wire ini mutation diam-diam
 			-- mati. Timing sama: sebelum old dipanggil (arahan).
 			pcall(tstate._applyMutationRules, deep)
+			-- [FIX C2-10] tstate.pcallOld (default true): false -> old()
+			-- LANGSUNG tanpa pcall — frame pcall tidak terlihat selama
+			-- yield InvokeServer (vektor B7); konsekuensi [DEEP-ERRPATH]
+			-- hilang.
 			-- [DEEP-ERRPATH] log juga jalur ERROR lalu rethrow (lihat
 			-- installNamecall) — error disimpan sbg metadata results.error.
-			local packed = table.pack(pcall(oldInvokeServer, self, ...))
 			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
+			local rethrow
+			if tstate.pcallOld == false then
+				results = table.pack(oldInvokeServer(self, ...))
 			else
-				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
-				-- remote yang throw tidak "mengembalikan" string error.
-				results = table.pack()
-				results.error = tostring(packed[2])
+				local packed = table.pack(pcall(oldInvokeServer, self, ...))
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+					rethrow = packed[2]
+				end
 			end
 			if deep then
 				args.deep = deep
 			end
 			if tstate.handler then
-				task.spawn(function()
-					pcall(tstate.handler, self, "invokeserver", args, results)
+				-- [FIX C2-12] dispatch via tstate._dispatchHandler.
+				tstate._dispatchHandler(function()
+					return tstate.handler(self, "invokeserver", args, results)
 				end)
 			end
-			if not packed[1] then
-				error(packed[2], 0)
+			local HL = tstate.hookLatency
+			if HL then
+				local dt = os.clock() - lat0
+				HL.count = HL.count + 1
+				HL.total = HL.total + dt
+				if dt > HL.max then
+					HL.max = dt
+				end
+			end
+			if rethrow ~= nil then
+				error(rethrow, 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -5573,13 +5837,108 @@ if not directHookState.invokeServer and hookFunction then
 	local ok, previous = pcall(hookFunction, baseInvokeServer, hookedInvokeServer)
 	if ok and type(previous) == "function" then
 		oldInvokeServer = previous
-		tstate.oldInvokeServer = tstate.oldInvokeServer or previous
+		-- [FIX C2-15] referensi old-hook via accessor (default tstate).
+		if tstate._refGet("oldInvokeServer") == nil then
+			tstate._refSet("oldInvokeServer", previous)
+		end
 		directHookState.invokeServer = true
 	elseif ok and type(restoreFunction) == "function" then
 		-- [FIX-BADPREV] lihat hookedFireServer — pulihkan hook rusak.
 		pcall(restoreFunction, baseInvokeServer)
 	end
 end
+end -- installDirectHooks
+-- [FIX AD-4] load: pasang direct hooks kecuali stealth (namecall only).
+if not tstate.stealthMode then
+	tstate.installDirectHooks()
+end
+-- [FIX C2-8/AD-4] STEALTH MODE runtime switch — DUA ARAH:
+--   tstate.setStealthMode(true)  -> lepas SEMUA hook kecuali namecall
+--                                   (3 direct + 2 Bindable + __newindex)
+--                                   = 1 permukaan hook.
+--   tstate.setStealthMode(false) -> PASANG ULANG via tstate.installDirectHooks()
+--                                   (fungsi reusable, bukan duplikat kode)
+--                                   + visHookBindables + __newindex bila
+--                                   incoming logging memang aktif.
+-- Trade-off yang harus user tahu (stealth ON): dot-call
+-- (pcall(remote.FireServer, remote, args)) TIDAK ke-log; Bindable
+-- fire/invoke tidak ke-log; hanya :FireServer() / :InvokeServer() via
+-- namecall yang ke-log. Default OFF — user yang memutuskan, tidak
+-- pernah auto-enable. Alias kompatibilitas: tstate.applyStealthMode.
+tstate.setStealthMode = function(on)
+	tstate.stealthMode = (on == true)
+	if tstate.stealthMode then
+		local restored = {}
+		if type(hookFunction) == "function" then
+			if directHookState.fireServer then
+				local oldRef = tstate._refGet("oldFireServer")
+				if type(oldRef) == "function" and pcall(hookFunction, baseFireServer, oldRef) then
+					directHookState.fireServer = false
+					restored[#restored + 1] = "fireServer"
+				end
+			end
+			if directHookState.unreliableFireServer and type(baseUnreliableFireServer) == "function" then
+				local oldRef = tstate._refGet("oldUnreliableFireServer")
+				if type(oldRef) == "function" and pcall(hookFunction, baseUnreliableFireServer, oldRef) then
+					directHookState.unreliableFireServer = false
+					restored[#restored + 1] = "unreliableFireServer"
+				end
+			end
+			if directHookState.invokeServer then
+				local oldRef = tstate._refGet("oldInvokeServer")
+				if type(oldRef) == "function" and pcall(hookFunction, baseInvokeServer, oldRef) then
+					directHookState.invokeServer = false
+					restored[#restored + 1] = "invokeServer"
+				end
+			end
+		end
+		-- [AD-4] __newindex (incoming logging) ikut dilepas — bagian dari
+		-- permukaan hook. Preferensi user disimpan utk dipasang ulang saat
+		-- stealth dimatikan.
+		if tstate.newIndexHooked then
+			tstate._stealthHadIncoming = (logClientEvents == true)
+			if type(disableIncomingHooks) == "function" then
+				pcall(disableIncomingHooks)
+			end
+			restored[#restored + 1] = "newindex"
+		end
+		if type(tstate.visRestoreBindables) == "function"
+			and (tstate.visBindFireHooked or tstate.visBindInvokeHooked) then
+			pcall(tstate.visRestoreBindables)
+			restored[#restored + 1] = "bindables"
+		end
+		-- namecall kini satu-satunya jalur logging — wajib ON.
+		tstate.namecallLoggingRequired = true
+		pcall(refreshBlockNamecall)
+		return true, restored
+	else
+		-- [AD-4] probe ulang bila directColonSupported belum terverifikasi
+		-- (dipaksa false saat stealth load) — tanpa ini directCovered tidak
+		-- pernah true -> namecall + direct hook DOUBLE-LOG.
+		if tstate.directColonSupported ~= true then
+			local okProbe, hit = pcall(probeDirectNamecall)
+			if okProbe then
+				tstate.directColonSupported = (hit == true)
+			end
+		end
+		if type(tstate.installDirectHooks) == "function" then
+			pcall(tstate.installDirectHooks)
+		end
+		if type(tstate.visHookBindables) == "function" then
+			pcall(tstate.visHookBindables)
+		end
+		if tstate._stealthHadIncoming then
+			if type(enableIncomingHooks) == "function" then
+				pcall(enableIncomingHooks)
+			end
+			tstate._stealthHadIncoming = nil
+		end
+		tstate.namecallLoggingRequired = (tstate.directColonSupported ~= true)
+		pcall(refreshBlockNamecall)
+		return true
+	end
+end
+tstate.applyStealthMode = tstate.setStealthMode -- alias kompatibilitas
 -- ============================================================
 -- [ENH-5] ANALYSIS + INTEGRITY + GENERIC BYPASS module
 -- Tracker (schema/timing/caller) di-wire di tstate.handler (chokepoint:
@@ -5593,6 +5952,16 @@ tstate.remoteTiming = tstate.remoteTiming or setmetatable({}, { __mode = "k" })
 tstate.remoteCallers = tstate.remoteCallers or setmetatable({}, { __mode = "k" })
 tstate.timingCap = tstate.timingCap or 128
 tstate.hookIntegrityReport = { lastCheck = 0, status = "idle", fails = 0, reinstallOk = 0 }
+-- [FIX C2-11] hook latency stats — di-update semua jalur hook (namecall +
+-- 3 direct + 2 Bindable). Query dari console: tstate.hookLatency.total /
+-- tstate.hookLatency.count (avg), .max. Avg > ~1ms = timing-probe
+-- anti-cheat (vektor B5) bisa flag — user tahu penyebabnya.
+tstate.hookLatency = tstate.hookLatency or { count = 0, total = 0, max = 0 }
+-- [FIX C2-12] jalankan pemroses queue bila asyncDispatch aktif (drain
+-- coroutine tunggal; dipanggil ulang aman — guard _queueProcRunning).
+if tstate.asyncDispatch then
+	pcall(tstate._startHandlerQueue)
+end
 -- [ENH-5-LIFE] Remote Lifecycle Tracking state: list destroy/clone remote
 -- (FIFO, cap di bawah) — state-only, tanpa UI.
 -- [ENH-5-RET] RemoteFunction return-type distribution (weak-key map).
@@ -6523,13 +6892,14 @@ tstate.checkHookIntegrity = function()
 		end
 	end
 	local broken = {}
-	if directHookState.fireServer and type(tstate.oldFireServer) ~= "function" then
+	-- [FIX C2-15] baca referensi old-hook via accessor (stealthRefStore-aware).
+	if directHookState.fireServer and type(tstate._refGet("oldFireServer")) ~= "function" then
 		broken[#broken + 1] = "fireServer"; directHookState.fireServer = false
 	end
-	if directHookState.unreliableFireServer and type(tstate.oldUnreliableFireServer) ~= "function" then
+	if directHookState.unreliableFireServer and type(tstate._refGet("oldUnreliableFireServer")) ~= "function" then
 		broken[#broken + 1] = "unreliableFireServer"; directHookState.unreliableFireServer = false
 	end
-	if directHookState.invokeServer and type(tstate.oldInvokeServer) ~= "function" then
+	if directHookState.invokeServer and type(tstate._refGet("oldInvokeServer")) ~= "function" then
 		broken[#broken + 1] = "invokeServer"; directHookState.invokeServer = false
 	end
 	if tstate.visBindFireHooked and type(tstate.visBindableFireHook) ~= "function" then
@@ -6551,12 +6921,25 @@ end
 tstate._startIntegrityLoop = function()
 	if not (type(task) == "table" and type(task.spawn) == "function") then return end
 	pcall(task.spawn, function()
-		local delay = 3
+		-- [FIX AD-6] ADAPTIVE interval: 30 detik pertama = 0.5s — window
+		-- deteksi setelah hook dibongkar mengecil (game yang kick 1-2 detik
+		-- setelah tamper tertangkap sebelum kick terjadi); setelahnya
+		-- backoff gradual ke 3s (CPU kembali normal). Status != "ok" ->
+		-- reset ke 0.5s (restore cepat). Logika checkHookIntegrity TIDAK
+		-- diubah — hanya interval.
+		local delay = 0.5
+		local started = os.clock()
 		while true do
 			if not tstate.enabled then break end
 			pcall(tstate.checkHookIntegrity)
 			local st = tstate.hookIntegrityReport.status or "ok"
-			if st == "ok" then delay = 3 else delay = math.min(delay * 2, 30) end
+			if st ~= "ok" then
+				delay = 0.5
+			elseif (os.clock() - started) <= 30 then
+				delay = 0.5
+			else
+				delay = math.min(delay + 0.25, 3)
+			end
 			task.wait(delay)
 		end
 	end)
@@ -7145,8 +7528,11 @@ local function installArchelonSpyMCP()
 
 	local bridge = type(tstate.mcp) == "table" and tstate.mcp or {}
 	tstate.mcp = bridge
+	-- [FIX C4-17] alias tstate.api (penamaan jujur: internal API lokal);
+	-- tstate.mcp dipertahankan untuk kompatibilitas script user lama.
+	tstate.api = bridge
 
-	bridge.name = "Archelon Spy Local Bridge (MCP-style)" -- [FIX DS-MCPDOC] honest: API lokal, bukan protokol MCP penuh
+	bridge.name = "Archelon Spy Internal API" -- [FIX DS-MCPDOC/C4-17] honest: API lokal, bukan protokol MCP penuh
 	bridge.version = 2
 	-- [PATCH KRITIK B4] jujur: ini API LOKAL Lua on-memory (bukan transport
 	-- MCP JSON-RPC sejati). Kind menandai bentuk nyatanya.
@@ -7528,7 +7914,8 @@ local function installArchelonSpyMCP()
 		argBlockRules = {}
 		argIgnoreRules = {}
 		tstate.visDeepBadges = nil
-		tstate.namecallLoggingRequired = tstate.directColonSupported ~= true
+		-- [FIX C2-8] stealth: direct hook TIDAK dipasang -> namecall wajib log.
+		tstate.namecallLoggingRequired = (tstate.directColonSupported ~= true) or tstate.stealthMode
 		refreshBlockNamecall()
 		unstacked = {}
 		lookingAt = nil
@@ -7598,10 +7985,24 @@ local function installArchelonSpyMCP()
 
 	for _, target in ipairs(targets) do
 		pcall(function()
+			-- [FIX AD-5] mode tersembunyi (tstate.hideObviousGenvKeys /
+			-- getgenv().hideObviousGenvKeys = true sebelum load): HANYA alias
+			-- generik pendek — tidak ada nama ArchelonSpy/ASPY/MCP/API di
+			-- getgenv. Akses console: getgenv()._a.ping() / getgenv()._h.api.
+			if tstate.hideObviousGenvKeys == true then
+				target._a = bridge
+				return
+			end
+			-- [FIX C4-17] alias API jujur di depan; alias MCP lama dipertahankan
+			-- untuk kompatibilitas script user yang sudah memakai nama lama.
+			target.ARCHELONSPY_API = bridge
+			target.ArchelonSpyAPI = bridge
+			target.ASPY_API = bridge
 			target.ARCHELONSPY_MCP = bridge
 			target.ArchelonSpyMCP = bridge
 			target.ASPY_MCP = bridge
 			target.ARCHELONSPY_MCP_OPTIONS = options
+			target.ARCHELONSPY_API_OPTIONS = options
 		end)
 	end
 
@@ -7618,6 +8019,8 @@ syncArchelonStateCollections()
 
 tstate.cleanup = function()
 	tstate.enabled = false;
+	-- [FIX C2-12] matikan pemroses queue dispatch (loop while berhenti).
+	tstate._queueProcRunning = false
 	-- [XCORR-CLEANUP] state korelasi dilepas saat cleanup: timeline
 	-- fireLog + agregat sequences/cooccur berumur panjang (anti leak).
 	pcall(function()
@@ -7639,17 +8042,37 @@ tstate.cleanup = function()
 		local targets = type(tstate.mcpTargets) == "table" and tstate.mcpTargets or {}
 		for _, target in ipairs(targets) do
 			if type(target) == "table" then
-				pcall(function()
-					if rawget(target, "ARCHELONSPY_MCP") == mcpBridge then
-						target.ARCHELONSPY_MCP = nil
-					end
-					if rawget(target, "ArchelonSpyMCP") == mcpBridge then
-						target.ArchelonSpyMCP = nil
-					end
-					if rawget(target, "ASPY_MCP") == mcpBridge then
-						target.ASPY_MCP = nil
-					end
-				end)
+			pcall(function()
+				if rawget(target, "ARCHELONSPY_MCP") == mcpBridge then
+					target.ARCHELONSPY_MCP = nil
+				end
+				if rawget(target, "ArchelonSpyMCP") == mcpBridge then
+					target.ArchelonSpyMCP = nil
+				end
+				if rawget(target, "ASPY_MCP") == mcpBridge then
+					target.ASPY_MCP = nil
+				end
+				-- [FIX C4-17] bersihkan alias API baru juga.
+				if rawget(target, "ARCHELONSPY_API") == mcpBridge then
+					target.ARCHELONSPY_API = nil
+				end
+				if rawget(target, "ArchelonSpyAPI") == mcpBridge then
+					target.ArchelonSpyAPI = nil
+				end
+				if rawget(target, "ASPY_API") == mcpBridge then
+					target.ASPY_API = nil
+				end
+				if rawget(target, "ARCHELONSPY_MCP_OPTIONS") ~= nil then
+					target.ARCHELONSPY_MCP_OPTIONS = nil
+				end
+				if rawget(target, "ARCHELONSPY_API_OPTIONS") ~= nil then
+					target.ARCHELONSPY_API_OPTIONS = nil
+				end
+				-- [FIX AD-5] alias generik mode tersembunyi ikut dibersihkan.
+				if rawget(target, "_a") == mcpBridge then
+					target._a = nil
+				end
+			end)
 			end
 		end
 	end
@@ -7692,7 +8115,8 @@ tstate.cleanup = function()
 		descAddedConn = nil
 	end
 	uninstallNamecall(true)
-	if directHookState.fireServer and tstate.oldFireServer then
+	-- [FIX C2-15] baca referensi old-hook via accessor (stealthRefStore-aware).
+	if directHookState.fireServer and tstate._refGet("oldFireServer") then
 		local restored = false
 		if type(restoreFunction) == "function" then
 			restored = pcall(function()
@@ -7701,14 +8125,14 @@ tstate.cleanup = function()
 		end
 		if not restored then
 			restored = pcall(function()
-				hookFunction(baseFireServer, tstate.oldFireServer)
+				hookFunction(baseFireServer, tstate._refGet("oldFireServer"))
 			end)
 		end
 		if restored then
 			directHookState.fireServer = false
 		end
 	end
-	if directHookState.unreliableFireServer and tstate.oldUnreliableFireServer and type(baseUnreliableFireServer) == "function" then
+	if directHookState.unreliableFireServer and tstate._refGet("oldUnreliableFireServer") and type(baseUnreliableFireServer) == "function" then
 		local restored = false
 		if type(restoreFunction) == "function" then
 			restored = pcall(function()
@@ -7717,14 +8141,14 @@ tstate.cleanup = function()
 		end
 		if not restored then
 			restored = pcall(function()
-				hookFunction(baseUnreliableFireServer, tstate.oldUnreliableFireServer)
+				hookFunction(baseUnreliableFireServer, tstate._refGet("oldUnreliableFireServer"))
 			end)
 		end
 		if restored then
 			directHookState.unreliableFireServer = false
 		end
 	end
-	if directHookState.invokeServer and tstate.oldInvokeServer then
+	if directHookState.invokeServer and tstate._refGet("oldInvokeServer") then
 		local restored = false
 		if type(restoreFunction) == "function" then
 			restored = pcall(function()
@@ -7733,7 +8157,7 @@ tstate.cleanup = function()
 		end
 		if not restored then
 			restored = pcall(function()
-				hookFunction(baseInvokeServer, tstate.oldInvokeServer)
+				hookFunction(baseInvokeServer, tstate._refGet("oldInvokeServer"))
 			end)
 		end
 		if restored then
@@ -7777,14 +8201,14 @@ local MCPRefresh = tstate.visMCPRefresh
 local MCPStat = tstate.visMCPStat
 local function mcpBadgeUpdate()
 	if not (MCPBadge and tstate) then return end
-	local bridge = tstate.mcp
+	local bridge = tstate.api or tstate.mcp -- [FIX C4-17] alias API dulu
 	local act = tstate.mcpActivity
 	local n = (type(act) == "table") and #act or 0
 	if bridge and bridge.ready then
-		MCPBadge.Text = "MCP: ON"
+		MCPBadge.Text = "API: ON"
 		MCPBadge.TextColor3 = Color3.fromRGB(76, 209, 55)
 	else
-		MCPBadge.Text = "MCP: OFF"
+		MCPBadge.Text = "API: OFF"
 		MCPBadge.TextColor3 = Color3.fromRGB(127, 143, 166)
 	end
 	MCPBadge.Text = MCPBadge.Text .. " " .. tostring(n)
@@ -7807,7 +8231,7 @@ local function refreshMCPPanel()
 		row.Size = UDim2.new(0, 509, 0, 17)
 		row.ZIndex = 42
 		row.Font = Enum.Font.SourceSans
-		row.Text = "// belum ada aktivitas MCP — panggil helper (mis. ARCHELONSPY_MCP.ping())"
+		row.Text = "// belum ada aktivitas Internal API — panggil helper (mis. ARCHELONSPY_API.ping())"
 		row.TextColor3 = Color3.fromRGB(127, 143, 166)
 		row.TextSize = 13
 		row.TextXAlignment = Enum.TextXAlignment.Left
@@ -7854,7 +8278,7 @@ local function refreshMCPPanel()
 		MCPStat.Text = stat
 	end
 	if MCPPanel and MCPPanel.Visible then
-		MCPPanelTitle.Text = "MCP Bridge Activity (" .. tostring(#(tstate.mcpActivity or {})) .. ")"
+		MCPPanelTitle.Text = "Internal API Activity (" .. tostring(#(tstate.mcpActivity or {})) .. ")"
 	end
 end
 
@@ -7923,6 +8347,9 @@ tstate.visHookBindables = function()
 -- [PATCH INTG E] status hook TERPISAH per metode — jujur bila hanya
 -- salah satu terpasang (tidak lagi satu flag gabungan yang menyesatkan).
 if tstate.visBindFireHooked and tstate.visBindInvokeHooked then return end
+-- [FIX C2-8] stealth mode: 2 hook Bindable di-skip — namecall yang
+-- menangani logging Bindable (bindableOutbound di wrapper namecall).
+if tstate.stealthMode then return end
 if type(hookFunction) ~= "function" then return end
 local _bb = tstate.visBindables
 if not _bb or type(_bb.baseFire) ~= "function" then return end
@@ -7931,6 +8358,8 @@ if not tstate.visBindFireHooked then
 	local hookedFire = hookClone(function(self, ...)
 		if tstate.enabled and typeof(self) == "Instance"
 			and self:IsA("BindableEvent") and tstate.bindableScan and not safeCheckCaller() then
+			-- [FIX C2-11] latency accounting (lihat hookedFireServer).
+			local lat0 = os.clock()
 			local args = table.pack(...)
 			-- [FIX-BIND-BLOCK] BlockList + rule Block per-arg kini dihormati di
 			-- jalur direct hook — dulu hanya di jalur namecall: executor dengan
@@ -7938,29 +8367,48 @@ if not tstate.visBindFireHooked then
 			if table.find(BlockList, self) or remoteMatchesArgRule(self, args, argBlockRules) then
 				return
 			end
+			-- [FIX C2-10] tstate.pcallOld (default true): false -> old()
+			-- LANGSUNG tanpa pcall (stack lebih bersih; [DEEP-ERRPATH] hilang).
 			-- [DEEP-ERRPATH] log juga jalur error lalu rethrow (lihat
 			-- installNamecall).
-			local packed = table.pack(pcall(oldFireB, self, ...))
 			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
+			local rethrow
+			if tstate.pcallOld == false then
+				results = table.pack(oldFireB(self, ...))
 			else
-				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
-				-- remote yang throw tidak "mengembalikan" string error.
-				results = table.pack()
-				results.error = tostring(packed[2])
+				local packed = table.pack(pcall(oldFireB, self, ...))
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+					rethrow = packed[2]
+				end
 			end
 			-- [FIX-DISPATCH] dispatch SAMA dengan call site lain (namecall + 3
-			-- direct hook): task.spawn + pcall. addToList sengaja me-raise
-			-- error (setelah restore identity) — tanpa spawn+pcall, error itu
-			-- bocor ke jalur :Fire game dan memecahkan perilaku game.
+			-- direct hook): [FIX C2-12] tstate._dispatchHandler (default
+			-- task.spawn + pcall; asyncDispatch=true -> queue). addToList
+			-- sengaja me-raise error (setelah restore identity) — tanpa
+			-- spawn+pcall, error itu bocor ke jalur :Fire game dan memecahkan
+			-- perilaku game.
 			if tstate.visBindableHandler then
-				task.spawn(function()
-					pcall(tstate.visBindableHandler, self, "fire", args, results)
+				tstate._dispatchHandler(function()
+					return tstate.visBindableHandler(self, "fire", args, results)
 				end)
 			end
-			if not packed[1] then
-				error(packed[2], 0)
+			local HL = tstate.hookLatency
+			if HL then
+				local dt = os.clock() - lat0
+				HL.count = HL.count + 1
+				HL.total = HL.total + dt
+				if dt > HL.max then
+					HL.max = dt
+				end
+			end
+			if rethrow ~= nil then
+				error(rethrow, 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -7969,7 +8417,10 @@ if not tstate.visBindFireHooked then
 	local okF, prevF = pcall(hookFunction, _bb.baseFire, hookedFire)
 	if okF and type(prevF) == "function" then
 		oldFireB = prevF
-		tstate.oldBindableFire = tstate.oldBindableFire or prevF
+		-- [FIX C2-15] referensi old-hook via accessor (default tstate).
+		if tstate._refGet("oldBindableFire") == nil then
+			tstate._refSet("oldBindableFire", prevF)
+		end
 		tstate.visBindFireHooked = true
 		-- [FIX U3-RESTORE E] simpan hook yg terpasang utk verifikasi restore.
 		tstate.visBindableFireHook = hookedFire
@@ -7982,33 +8433,53 @@ if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
 	local hookedInvoke = hookClone(function(self, ...)
 		if tstate.enabled and typeof(self) == "Instance"
 			and self:IsA("BindableFunction") and tstate.bindableScan and not safeCheckCaller() then
+			-- [FIX C2-11] latency accounting (lihat hookedFireServer).
+			local lat0 = os.clock()
 			local args = table.pack(...)
 			-- [FIX-BIND-BLOCK] BlockList + rule Block per-arg kini dihormati
 			-- (konsisten dengan hookedFire di atas & jalur namecall).
 			if table.find(BlockList, self) or remoteMatchesArgRule(self, args, argBlockRules) then
 				return nil
 			end
+			-- [FIX C2-10] tstate.pcallOld (default true): false -> old()
+			-- LANGSUNG tanpa pcall (stack lebih bersih; [DEEP-ERRPATH] hilang).
 			-- [DEEP-ERRPATH] log juga jalur error lalu rethrow (lihat
 			-- installNamecall).
-			local packed = table.pack(pcall(oldInvokeB, self, ...))
 			local results
-			if packed[1] then
-				results = table.pack(table.unpack(packed, 2, packed.n))
+			local rethrow
+			if tstate.pcallOld == false then
+				results = table.pack(oldInvokeB(self, ...))
 			else
-				-- [DEEP-ERRPATH] error = METADATA, bukan return value —
-				-- remote yang throw tidak "mengembalikan" string error.
-				results = table.pack()
-				results.error = tostring(packed[2])
+				local packed = table.pack(pcall(oldInvokeB, self, ...))
+				if packed[1] then
+					results = table.pack(table.unpack(packed, 2, packed.n))
+				else
+					-- [DEEP-ERRPATH] error = METADATA, bukan return value —
+					-- remote yang throw tidak "mengembalikan" string error.
+					results = table.pack()
+					results.error = tostring(packed[2])
+					rethrow = packed[2]
+				end
 			end
-			-- [FIX-DISPATCH] task.spawn + pcall (konsisten dengan semua call
-			-- site lain) — error handler tidak bocor ke jalur :Invoke game.
+			-- [FIX-DISPATCH] [FIX C2-12] tstate._dispatchHandler (konsisten
+			-- dengan semua call site lain) — error handler tidak bocor ke
+			-- jalur :Invoke game.
 			if tstate.visBindableHandler then
-				task.spawn(function()
-					pcall(tstate.visBindableHandler, self, "invoke", args, results)
+				tstate._dispatchHandler(function()
+					return tstate.visBindableHandler(self, "invoke", args, results)
 				end)
 			end
-			if not packed[1] then
-				error(packed[2], 0)
+			local HL = tstate.hookLatency
+			if HL then
+				local dt = os.clock() - lat0
+				HL.count = HL.count + 1
+				HL.total = HL.total + dt
+				if dt > HL.max then
+					HL.max = dt
+				end
+			end
+			if rethrow ~= nil then
+				error(rethrow, 0)
 			end
 			return table.unpack(results, 1, results.n)
 		end
@@ -8017,7 +8488,10 @@ if type(_bb.baseInvoke) == "function" and not tstate.visBindInvokeHooked then
 	local okI, prevI = pcall(hookFunction, _bb.baseInvoke, hookedInvoke)
 	if okI and type(prevI) == "function" then
 		oldInvokeB = prevI
-		tstate.oldBindableInvoke = tstate.oldBindableInvoke or prevI
+		-- [FIX C2-15] referensi old-hook via accessor (default tstate).
+		if tstate._refGet("oldBindableInvoke") == nil then
+			tstate._refSet("oldBindableInvoke", prevI)
+		end
 		tstate.visBindInvokeHooked = true
 		-- [FIX U3-RESTORE E] simpan hook yg terpasang utk verifikasi restore.
 		tstate.visBindableInvokeHook = hookedInvoke
@@ -8150,19 +8624,20 @@ local function doRestore(hookedFlag, oldRef, baseFn, ourHook)
 	-- -> rantai mereka kembali persis semula.
 	return "unverified (unexpected function in place; chain left unchanged)", false
 end
-local fs, fc = doRestore(tstate.visBindFireHooked, tstate.oldBindableFire, _bb.baseFire, tstate.visBindableFireHook)
+-- [FIX C2-15] baca/tulis referensi old-hook via accessor (stealthRefStore-aware).
+local fs, fc = doRestore(tstate.visBindFireHooked, tstate._refGet("oldBindableFire"), _bb.baseFire, tstate.visBindableFireHook)
 fireStatus = fs
 if fc then
 	tstate.visBindFireHooked = false
-	tstate.oldBindableFire = nil
+	tstate._refSet("oldBindableFire", nil)
 	tstate.visBindableFireHook = nil
 	fireRestored = true
 end
-local is, ic = doRestore(tstate.visBindInvokeHooked, tstate.oldBindableInvoke, _bb.baseInvoke, tstate.visBindableInvokeHook)
+local is, ic = doRestore(tstate.visBindInvokeHooked, tstate._refGet("oldBindableInvoke"), _bb.baseInvoke, tstate.visBindableInvokeHook)
 invokeStatus = is
 if ic then
 	tstate.visBindInvokeHooked = false
-	tstate.oldBindableInvoke = nil
+	tstate._refSet("oldBindableInvoke", nil)
 	tstate.visBindableInvokeHook = nil
 	invokeRestored = true
 end
@@ -8454,6 +8929,9 @@ local function scanScripts(filter)
 	list.CanvasSize = UDim2.new(0, 0, 0, math.max(n, 192))
 	status.Text = "scanned " .. tostring(count) .. " scripts"
 end
+-- [SR-16] export agar tab GAME SCRIPTS di Script Reader bisa memicu scan
+-- tanpa klik tombol lama (tombol kini dipindah jadi tab container).
+tstate._scanScripts = scanScripts
 
 btn.MouseButton1Click:Connect(function()
 	panel.Visible = not panel.Visible
@@ -8784,6 +9262,9 @@ local function scanClosures(filter)
 	list.CanvasSize = UDim2.new(0, 0, 0, math.max(n, 192))
 	status.Text = "scanned " .. tostring(count) .. " closures"
 end
+-- [SR-16] export agar tab CLOSURES di Script Reader bisa memicu scan
+-- tanpa klik tombol lama (tombol kini dipindah jadi tab container).
+tstate._scanClosures = scanClosures
 
 btn.MouseButton1Click:Connect(function()
 	panel.Visible = not panel.Visible
@@ -8799,7 +9280,214 @@ end)
 end
 tstate.visWireClosureSpy()
 
-pcall(installArchelonSpyMCP)
--- [ENH-5-BYPASS] generic bypass (covers Adonis + Kohl's + HD Admin);
--- runAdonisBypass lama tetap ada utk compat tapi tidak dipanggil.
+-- ============================================================
+-- [SR-16] SCRIPT READER — konsolidasi 4 panel jadi 1 tombol + 1 panel
+-- ber-tab (permintaan awal user: "gabung 7-pill + Script Info jadi 1
+-- Script Reader"; sebelumnya malah jadi 4 panel terpisah). Panel lama
+-- (DeepTraceFrame 7-pill, ScriptInfoPanel, ScriptScanPanel,
+-- ClosureSpyPanel) TIDAK lagi jendela terpisah — masing-masing menjadi
+-- SECTION di dalam ScriptReaderFrame. Render logic & wiring masing-masing
+-- TIDAK diubah — hanya reparent; tombol lama dipindah menjadi TAB
+-- (wiring klik lama tetap hidup). Tombol entry tunggal: DeepBtn
+-- (di-relabel "Script Reader", lihat initDeepLogic).
+-- ============================================================
+tstate.visBuildScriptReader = function()
+local container = Instance.new("Frame")
+container.Name = "ScriptReaderFrame"
+container.Parent = mainFrame
+container.BackgroundColor3 = Color3.fromRGB(13, 17, 23)
+container.BorderSizePixel = 0
+container.Position = UDim2.new(0, 207, 0, 0)
+container.Size = UDim2.new(0, 553, 0, 322)
+container.ZIndex = 35
+container.Visible = false
+local corner = Instance.new("UICorner")
+corner.CornerRadius = UDim.new(0, 10)
+corner.Parent = container
+local title = Instance.new("TextLabel")
+title.Name = "ScriptReaderTitle"
+title.Parent = container
+title.BackgroundTransparency = 1
+title.Position = UDim2.new(0, 14, 0, 4)
+title.Size = UDim2.new(0, 320, 0, 22)
+title.ZIndex = 36
+title.Font = Enum.Font.Code
+title.Text = "// SCRIPT READER"
+title.TextColor3 = Color3.fromRGB(0, 209, 178)
+title.TextSize = 18
+title.TextXAlignment = Enum.TextXAlignment.Left
+local close = Instance.new("TextButton")
+close.Name = "ScriptReaderClose"
+close.Parent = container
+close.BackgroundColor3 = Color3.fromRGB(53, 59, 72)
+close.BorderSizePixel = 0
+close.Position = UDim2.new(0, 499, 0, 4)
+close.Size = UDim2.new(0, 40, 0, 22)
+close.ZIndex = 36
+close.Font = Enum.Font.SourceSans
+close.Text = "X"
+close.TextColor3 = Color3.fromRGB(250, 251, 255)
+close.TextSize = 14
+-- 4 section = panel lama di-reparent ke dalam container.
+local sections = {
+	{ key = "ctx", label = "CALLER CONTEXT", panel = Deep and Deep.DeepTraceFrame },
+	{ key = "script", label = "CALLER SCRIPT", panel = tstate.visScriptPanel },
+	{ key = "scripts", label = "GAME SCRIPTS", panel = tstate.visScriptScan and tstate.visScriptScan.panel },
+	{ key = "closures", label = "CLOSURES", panel = tstate.visClosureSpy and tstate.visClosureSpy.panel },
+}
+local tabs = {}
+local active = "ctx"
+local function applyTab()
+	for _, s in ipairs(sections) do
+		if s.panel then
+			s.panel.Visible = (s.key == active)
+		end
+		local tab = tabs[s.key]
+		if tab then
+			tab.TextColor3 = (s.key == active)
+				and Color3.fromRGB(0, 209, 178)
+				or Color3.fromRGB(139, 148, 158)
+		end
+	end
+end
+-- tombol lama (wiring render-nya tetap hidup) dipakai sebagai tab;
+-- section tanpa tombol lama (ctx/DeepTrace) dapat tab baru.
+local oldBtnMap = {
+	script = InfoButtonsScroll:FindFirstChild("ScriptInfoBtn"),
+	scripts = InfoButtonsScroll:FindFirstChild("ScriptScanBtn"),
+	closures = InfoButtonsScroll:FindFirstChild("ClosureBtn"),
+}
+-- [SR-16] elemen internal (list/status/note) di-fit ke tinggi section
+-- 264px — panel lama didesain utk frame penuh 322px; tanpa ini elemen
+-- bawah (DeepStatus y=292, ScriptInfoNote y=312, dst.) terpotong.
+local fitLayout = {
+	ctx = {
+		{ name = "DeepListScroll", pos = UDim2.new(0, 14, 0, 88), size = UDim2.new(0, 525, 0, 148) },
+		{ name = "DeepStatus", pos = UDim2.new(0, 14, 0, 240), size = UDim2.new(0, 525, 0, 20) },
+	},
+	script = {
+		{ name = "ScriptInfoList", pos = UDim2.new(0, 14, 0, 34), size = UDim2.new(0, 525, 0, 210) },
+		{ name = "ScriptInfoNote", pos = UDim2.new(0, 14, 0, 246), size = UDim2.new(0, 525, 0, 12) },
+	},
+	scripts = {
+		{ name = "ScriptScanList", pos = UDim2.new(0, 14, 0, 84), size = UDim2.new(0, 525, 0, 158) },
+		{ name = "ScriptScanStatus", pos = UDim2.new(0, 14, 0, 244), size = UDim2.new(0, 525, 0, 16) },
+	},
+	closures = {
+		{ name = "ClosureSpyList", pos = UDim2.new(0, 14, 0, 84), size = UDim2.new(0, 525, 0, 158) },
+		{ name = "ClosureSpyStatus", pos = UDim2.new(0, 14, 0, 244), size = UDim2.new(0, 525, 0, 16) },
+	},
+}
+local bx = 14
+for _, s in ipairs(sections) do
+	if s.panel then
+		s.panel.Parent = container
+		s.panel.Position = UDim2.new(0, 0, 0, 58)
+		s.panel.Size = UDim2.new(0, 553, 0, 264)
+		s.panel.ZIndex = 37
+		s.panel.Visible = false
+		for _, adj in ipairs(fitLayout[s.key] or {}) do
+			local el = s.panel:FindFirstChild(adj.name)
+			if el then
+				el.Position = adj.pos
+				el.Size = adj.size
+			end
+		end
+		-- tombol X internal tiap section juga menutup CONTAINER (handler
+		-- lama tetap jalan: sembunyikan section; sebagian restore InfoFrame —
+		-- samakan semua: kembali ke panel info remote).
+		for _, c in ipairs(s.panel:GetChildren()) do
+			if c:IsA("TextButton") and (c.Name == "DeepClose" or c.Name == "ScriptInfoClose"
+				or c.Name == "ScriptScanClose" or c.Name == "ClosureSpyClose") then
+				c.MouseButton1Click:Connect(function()
+					container.Visible = false
+					InfoFrame.Visible = true
+				end)
+			end
+		end
+		local tab = oldBtnMap[s.key]
+		if not tab then
+			tab = Instance.new("TextButton")
+			tab.MouseButton1Click:Connect(function()
+				active = s.key
+				applyTab()
+				InfoFrame.Visible = false
+				if s.key == "ctx" and type(tstate._deepOpen) == "function" then
+					tstate._deepOpen()
+				end
+			end)
+		else
+			-- handler KEDUA (jalur tab): set tab aktif — handler PERTAMA
+			-- (asli) sudah me-render section ini. applyTab menyembunyikan
+			-- section lain (semantik tab, bukan toggle).
+			tab.MouseButton1Click:Connect(function()
+				active = s.key
+				applyTab()
+				InfoFrame.Visible = false
+			end)
+		end
+		tab.Name = "SRTab_" .. s.key
+		tab.Parent = container
+		tab.BackgroundColor3 = Color3.fromRGB(24, 30, 39)
+		tab.BorderSizePixel = 0
+		tab.Position = UDim2.new(0, bx, 0, 30)
+		tab.Size = UDim2.new(0, 128, 0, 24)
+		tab.ZIndex = 36
+		tab.Font = Enum.Font.Code
+		tab.Text = s.label
+		tab.TextSize = 13
+		tab.TextColor3 = Color3.fromRGB(139, 148, 158)
+		local tc = Instance.new("UICorner")
+		tc.CornerRadius = UDim.new(0, 6)
+		tc.Parent = tab
+		tabs[s.key] = tab
+		bx = bx + 132
+	end
+end
+close.MouseButton1Click:Connect(function()
+	container.Visible = false
+	-- konsisten dgn tombol X section lama: kembali ke panel info remote.
+	InfoFrame.Visible = true
+end)
+applyTab()
+-- entry API: dipakai DeepBtn "Script Reader" (default tab: CALLER CONTEXT
+-- bila ada remote terpilih, GAME SCRIPTS bila belum).
+tstate.visOpenScriptReader = function(tabKey)
+	container.Visible = true
+	InfoFrame.Visible = false
+	if tabKey then
+		active = tabKey
+	end
+	applyTab()
+	if active == "ctx" and type(tstate._deepOpen) == "function" then
+		tstate._deepOpen()
+	elseif active == "scripts" and type(tstate._scanScripts) == "function"
+		and tstate.visScriptScan and tstate.visScriptScan.search then
+		tstate._scanScripts(tstate.visScriptScan.search.Text)
+	elseif active == "closures" and type(tstate._scanClosures) == "function"
+		and tstate.visClosureSpy and tstate.visClosureSpy.search then
+		tstate._scanClosures(tstate.visClosureSpy.search.Text)
+	end
+end
+return container
+end
+tstate.visScriptReader = tstate.visBuildScriptReader()
+-- [SR-16] rapikan grid InfoButtonsScroll: 3 tombol section pindah jadi
+-- tab container -> MutationBtn naik ke baris kosong, canvas menyusut.
+if tstate.MutationBtn then
+	tstate.MutationBtn.Position = UDim2.new(0, 10, 0, 262)
+end
+InfoButtonsScroll.CanvasSize = UDim2.new(0, 0, 0, 294)
+
+-- [FIX C1-1] MCP/Internal API install TIDAK lagi silent: kalau salah satu
+-- helper error di executor tertentu, bridge gagal total TANPA tanda — user
+-- baru tahu ARCHELONSPY_MCP nil saat mencoba memakainya. Sekarang: warn
+-- di F9 (output) dengan pesan error asli.
+local okMCP, errMCP = pcall(installArchelonSpyMCP)
+if not okMCP then
+	warn("[ArchelonSpy] Internal API (MCP) install failed:", tostring(errMCP))
+end
+-- [ENH-5-BYPASS] generic bypass (covers Adonis + Kohl's + HD Admin).
+-- [R1-DEAD] rantai legacy runAdonisBypass (+ detectAdonis/bypassAdonis/
+-- resolveAdonisEnv) dihapus di Putaran 1 — tidak pernah dipanggil.
 pcall(function() if tstate.runGenericBypass then tstate.runGenericBypass() end end)
