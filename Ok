@@ -1,0 +1,831 @@
+--[[ ============================================================
+	ExplodeAll — "explode (This is not explode like you thinking)"
+	============================================================
+	Standalone tool (BUKAN fitur ArchelonSpy — script terpisah).
+	Tujuan: fire SEMUA remote/bindable yang bisa ditangkap mesin
+	deteksi ArchelonSpy_final_clean (RemoteEvent, UnreliableRemoteEvent,
+	RemoteFunction, BindableEvent, BindableFunction — termasuk
+	nil-parented via getnilinstances bila executor support).
+
+	Teknik deteksi dipakai ulang dari ArchelonSpy_final_clean:
+	- [EA-1] baseMethodOf: base method via instance live / temp
+	  Instance.new (pola baseFireServer/baseInvokeServer spy).
+	- [EA-2] direct hook base method via hookfunction + hookClone
+	  (clonefunction/newcclosure) — menangkap fire dari SEMUA sintaks
+	  (colon / dot / cached reference), gate safeCheckCaller supaya
+	  fire milik tool sendiri tidak di-capture ulang (no feedback
+	  loop).
+	- [EA-3] enumerasi GetDescendants (+ QueryDescendants bila ada)
+	  + DescendantAdded + getNilInstancesSafe-style utk nil-parented.
+	- [EA-4] dispatch fire (pola runner spy): FireServer /
+	  InvokeServer / Bindable Fire / Invoke, pcall-wrapped.
+
+	Args replay: tool passif menangkap snapshot args per remote
+	(ring A.argHistory snapshot terakhir, teknik stash ArchelonSpy)
+	→ explode me-fire multi-variant: replay semua snapshot + varian
+	tanpa args; remote tanpa capture → fire tanpa args.
+
+	EXCLUDE DEFAULT: remote bernama kick/ban TIDAK di-fire
+	(A.excludePatterns = {"kick","ban"}, word-segment match) —
+	kosongkan list utk benar-benar fire SEMUA.
+
+	Efek = SERVER-SIDE NYATA (bukan visual client): tool hanya
+	mengirim panggilan remote sungguhan; efek terjadi hanya kalau
+	server menerima/memprosesnya ("jika ada kerentanan"). Tidak ada
+	fake effect client-side.
+
+	Modes:
+	- MANUAL (default): 1 klik explode = 1 round penuh fire semua
+	  remote; user sendiri memilih berapa kali klik.
+	- SPAM: klik explode = mulai loop fire berulang; klik explode
+	  lagi = berhenti.
+
+	Config (getgenv().ExplodeAll / A):
+	- A.spamDelay = 0.15      — jeda antar round saat SPAM (detik;
+	  0 = back-to-back per-frame)
+	- A.autoRescanRounds = 5   — full rescan tiap N round saat spam
+	- A.includeNil = true      — ikutkan nil-parented (getnilinstances)
+	- A.excludePatterns = {"kick","ban"} — DEFAULT mengecualikan
+	  remote bernama kick/ban (word-segment match: "KickPlayer",
+	  "kick_user", "BAN", "BANPlayer" match; "BankDeposit" TIDAK
+	  match). Kosongkan list = fire SEMUA.
+	- A.argHistory = 2         — jumlah snapshot args terakhir yang
+	  di-replay per remote (1 = hanya terbaru)
+	- A.fireEmptyVariant = true — remote berstash juga di-fire
+	  sekali TANPA args (varian tambahan)
+	- A.maxInflightInvokes = 64 — batas invoke concurrent (anti
+	  thread-pileup saat InvokeServer tidak pernah dibalas)
+
+	Batas jujur:
+	- Server yang validasi args dengan benar akan menolak fire
+	  kosong/stale — efek hanya muncul kalau server memang
+	  memprosesnya.
+	- InvokeServer di-spawn terpisah (tidak memblokir loop); invoke
+	  yang hang dibatasi A.maxInflightInvokes (melewati batas →
+	  di-skip round itu, dihitung di stats.skipped).
+	- Volume fire bisa sangat besar (multi-variant + spam delay
+	  rendah) — server ber-anti-flood bisa kick; turunkan
+	  A.fireEmptyVariant/A.argHistory atau naikkan A.spamDelay.
+	- getnilinstances/hookfunction bersifat executor-dependent —
+	  bagian yang tidak tersedia dilewati (pcall), tool tetap jalan
+	  dengan coverage yang tersisa.
+	============================================================ ]]
+
+-- ================= state (re-run safe) =================
+local A = (getgenv and getgenv().ExplodeAll) or {}
+if getgenv then
+	getgenv().ExplodeAll = A
+end
+A.mode = A.mode or "manual" -- "manual" | "spam"
+A.spamDelay = A.spamDelay or 0.15
+A.autoRescanRounds = A.autoRescanRounds or 5
+if A.includeNil == nil then
+	A.includeNil = true
+end
+-- [EA-7] migrasi default sekali: versi lama men-set excludePatterns={}
+-- (tanpa exclude). Load v2 pertama kali me-reset default kosong ke
+-- {"kick","ban"}; kustomisasi user SETELAH load v2 dipertahankan.
+if A._v2 ~= true then
+	A._v2 = true
+	if type(A.excludePatterns) ~= "table" or #A.excludePatterns == 0 then
+		A.excludePatterns = nil
+	end
+end
+A.excludePatterns = A.excludePatterns or { "kick", "ban" }
+A.argHistory = A.argHistory or 2
+if A.fireEmptyVariant == nil then
+	A.fireEmptyVariant = true
+end
+A.maxInflightInvokes = A.maxInflightInvokes or 64
+A.argsStash = A.argsStash or setmetatable({}, { __mode = "k" })
+A._segCache = A._segCache or setmetatable({}, { __mode = "k" })
+A._nilErr = A._nilErr or setmetatable({}, { __mode = "k" })
+A.stats = A.stats or { rounds = 0, fires = 0, errors = 0, skipped = 0 }
+A.stats.skipped = A.stats.skipped or 0
+local stats = A.stats
+A._inflight = 0 -- reset saat load; invoke lama yang masih in-flight
+--               (re-run) tidak terhitung — edge yang diterima.
+A.spamming = false
+A.capture = true
+
+local typeof_ = typeof or type
+local isA = game.IsA
+
+-- ================= [EA-1] base method resolver ==========
+-- Pola ArchelonSpy_final_clean: instance live dulu (menghindari
+-- pembuatan instance temp yang bisa terdeteksi), fallback temp.
+local function baseMethodOf(className, methodName)
+	local okD, all = pcall(function()
+		return game:GetDescendants()
+	end)
+	if okD and type(all) == "table" then
+		for i = 1, #all do
+			local v = all[i]
+			if v.ClassName == className then
+				local okM, m = pcall(function()
+					return v[methodName]
+				end)
+				if okM and type(m) == "function" then
+					return m
+				end
+			end
+		end
+	end
+	-- Bindable (class client-side) aman dibuat temp; remote class
+	-- juga aman di sebagian besar executor — pcall guard.
+	local okT, tmp = pcall(Instance.new, className)
+	if okT then
+		local okM, m = pcall(function()
+			return tmp[methodName]
+		end)
+		pcall(function()
+			tmp:Destroy()
+		end)
+		if okM and type(m) == "function" then
+			return m
+		end
+	end
+	return nil
+end
+
+-- ================= hook plumbing ([EA-2]) ================
+local hookClone = clonefunction or newcclosure or function(fn)
+	return fn
+end
+local hookFunction = hookfunction
+do
+	-- probe pola _probeHookClone spy: hookClone harus menghasilkan
+	-- C closure, kalau tidak hook terdeteksi via islclosure.
+	local okP, probe = pcall(hookClone, function() end)
+	local isC = false
+	if okP and type(probe) == "function" then
+		if type(iscclosure) == "function" then
+			isC = (iscclosure(probe) == true)
+		elseif type(islclosure) == "function" then
+			isC = (islclosure(probe) ~= true)
+		end
+	end
+	if not isC then
+		warn("[ExplodeAll] hookClone is not a C closure — arg capture hook " ..
+			"may be detectable (islclosure) or unavailable on this executor.")
+	end
+end
+local function safeCheckCaller()
+	if type(checkcaller) ~= "function" then
+		return false
+	end
+	local ok, r = pcall(checkcaller)
+	return ok and r or false
+end
+
+-- ================= enumerasi ([EA-3]) =====================
+local known = {}
+local seen = setmetatable({}, { __mode = "k" })
+local nilKnown = {}
+local nilSeen = setmetatable({}, { __mode = "k" })
+local function isExplodable(inst)
+	if typeof_(inst) ~= "Instance" then
+		return false
+	end
+	return isA(inst, "RemoteEvent") or isA(inst, "UnreliableRemoteEvent")
+		or isA(inst, "RemoteFunction") or isA(inst, "BindableEvent")
+		or isA(inst, "BindableFunction")
+end
+local function addKnown(inst)
+	if isExplodable(inst) and not seen[inst] then
+		seen[inst] = true
+		known[#known + 1] = inst
+	end
+end
+local function scanAll()
+	local list = nil
+	if type(game.QueryDescendants) == "function" then
+		local okQ, r = pcall(function()
+			return game:QueryDescendants("Instance")
+		end)
+		if okQ and type(r) == "table" then
+			list = r
+		end
+	end
+	if not list then
+		local okG, r = pcall(function()
+			return game:GetDescendants()
+		end)
+		if okG and type(r) == "table" then
+			list = r
+		end
+	end
+	for i = 1, #(list or {}) do
+		addKnown(list[i])
+	end
+	-- [EA-3] nil-parented (pola getNilInstancesSafe spy) — remote
+	-- parented ke nil tetap bisa menerima fire.
+	if A.includeNil and type(getnilinstances) == "function" then
+		pcall(function()
+			for _, v in ipairs(getnilinstances()) do
+				if isExplodable(v) and not nilSeen[v] then
+					nilSeen[v] = true
+					nilKnown[#nilKnown + 1] = v
+				end
+			end
+		end)
+	end
+end
+-- re-run tanpa close: putuskan listener lama (closure lama menulis
+-- ke array known lama yang sudah tidak terpakai = leak).
+if A._descConn then
+	pcall(function()
+		A._descConn:Disconnect()
+	end)
+end
+-- forward declaration: dipakai handler DescendantAdded di bawah,
+-- didefinisikan di bagian [EA-4] dispatch (setelah bagian ini).
+local fireOne, isExcluded
+local descConn = game.DescendantAdded:Connect(function(o)
+	if not isExplodable(o) then
+		return
+	end
+	addKnown(o)
+	-- [EA-6] auto-execute integrasi: remote baru muncul saat spam
+	-- aktif → langsung di-fire, tidak menunggu round berikutnya.
+	if A.spamming and fireOne and not isExcluded(o, A.excludePatterns) then
+		task.spawn(fireOne, o, false)
+	end
+end)
+A._descConn = descConn
+
+-- ================= [EA-2] capture hooks ===================
+-- Menangkap args terakhir per remote (replay material). Gate
+-- safeCheckCaller: fire dari exploit (termasuk round ExplodeAll
+-- sendiri) tidak di-capture ulang → tidak ada feedback loop.
+local hookTargets = {
+	{ class = "RemoteEvent", method = "FireServer" },
+	{ class = "UnreliableRemoteEvent", method = "FireServer" },
+	{ class = "RemoteFunction", method = "InvokeServer" },
+	{ class = "BindableEvent", method = "Fire" },
+	{ class = "BindableFunction", method = "Invoke" },
+}
+A.hookedBases = A.hookedBases or {}
+if not A.hooked then
+	local hookedBaseSeen = {}
+	for _, h in ipairs(A.hookedBases) do
+		hookedBaseSeen[h.base] = true
+	end
+	for _, t in ipairs(hookTargets) do
+		local base = baseMethodOf(t.class, t.method)
+		-- [EA-2-DEDUP] beberapa executor share base FireServer antara
+		-- RemoteEvent & UnreliableRemoteEvent (pola spy: skip bila
+		-- sama) — hook dua kali = hook menempel pada hook sendiri.
+		if type(base) == "function" and type(hookFunction) == "function"
+			and not hookedBaseSeen[base] then
+			hookedBaseSeen[base] = true
+			local old
+			local replacement = hookClone(function(self, ...)
+				-- gate generik: base method hanya dipunyai class
+				-- fireable — cukup pastikan self adalah instance
+				-- explorable (aman utk shared-base executor juga).
+				if A.capture and not safeCheckCaller() and isExplodable(self) then
+					-- [EA-8] ring snapshot: simpan A.argHistory set args
+					-- terakhir (packed copy, terbaru di depan) — replay
+					-- multi-variant saat fire.
+					local hist = A.argHistory
+					if type(hist) ~= "number" or hist < 1 then
+						hist = 1
+					end
+					local entry = A.argsStash[self]
+					if type(entry) ~= "table" then
+						entry = {}
+						A.argsStash[self] = entry
+					end
+					table.insert(entry, 1, table.pack(...))
+					while #entry > hist do
+						table.remove(entry)
+					end
+				end
+				return old(self, ...)
+			end)
+			local ok, previous = pcall(hookFunction, base, replacement)
+			if ok and type(previous) == "function" then
+				old = previous
+				A.hookedBases[#A.hookedBases + 1] = { base = base, old = previous }
+			end
+		end
+	end
+	A.hooked = #A.hookedBases > 0
+	if not A.hooked then
+		warn("[ExplodeAll] direct arg-capture hooks unavailable (no hookfunction " ..
+			"or base methods) — fires will use empty args.")
+	end
+end
+
+-- ================= [EA-4] fire dispatch ==================
+local function isInvokingClass(cn)
+	return cn == "RemoteFunction" or cn == "BindableFunction"
+end
+local function doFire(r, m, st)
+	if st and (st.n or 0) > 0 then
+		return pcall(function()
+			r[m](r, table.unpack(st, 1, st.n))
+		end)
+	end
+	return pcall(function()
+		r[m](r)
+	end)
+end
+-- [EA-7] word-segment matcher utk exclude nama: "KickPlayer" →
+-- {kick, player}, "kick_user" → {kick, user}, "BAN" → {ban},
+-- "BANPlayer" → {ban, player}; "BankDeposit" → {bank, deposit}
+-- TIDAK match "ban" (anti false-positive). Hasil di-cache per
+-- remote (weak), valid sampai nama remote berubah.
+local function isLowerLetter(ch)
+	return ch:lower() == ch and ch:upper() ~= ch
+end
+local function isUpperLetter(ch)
+	return ch:upper() == ch and ch:lower() ~= ch
+end
+local function nameSegments(name)
+	local nm = tostring(name or "")
+	local segs, start, prevLower = {}, 1, false
+	for i = 1, #nm do
+		local ch = nm:sub(i, i)
+		if ch:find("%A") then
+			-- pemisah (_ - . spasi dll) → tutup segmen
+			if i > start then
+				segs[#segs + 1] = nm:sub(start, i - 1):lower()
+			end
+			start = i + 1
+			prevLower = false
+		else
+			-- camel boundary: lower→upper ("KickPlayer"), atau
+			-- akhir akronim upper+next-lower ("BANPlayer" → ban|player)
+			local nextLower = i < #nm and isLowerLetter(nm:sub(i + 1, i + 1))
+			if isUpperLetter(ch) and i > start and (prevLower or nextLower) then
+				segs[#segs + 1] = nm:sub(start, i - 1):lower()
+				start = i
+			end
+			prevLower = isLowerLetter(ch)
+		end
+	end
+	if #nm >= start then
+		segs[#segs + 1] = nm:sub(start):lower()
+	end
+	return segs
+end
+isExcluded = function(r, patterns)
+	local n = (type(patterns) == "table") and #patterns or 0
+	if n == 0 then
+		return false
+	end
+	local nm = tostring(r.Name or "")
+	local c = A._segCache[r]
+	if not c or c.name ~= nm then
+		c = { name = nm, segs = nameSegments(nm) }
+		A._segCache[r] = c
+	end
+	local segs = c.segs
+	for s = 1, #segs do
+		local seg = segs[s]
+		for p = 1, n do
+			local pat = string.lower(tostring(patterns[p]))
+			-- segmen sama + infleksi umum, termasuk konsonan ganda
+			-- (banned/banning = ban+n+ed/ing) → cakup "PlayerKicked"
+			-- / "Banned" / "Kicking".
+			local last = pat:sub(-1)
+			if seg == pat or seg == pat .. "s" or seg == pat .. "ed"
+				or seg == pat .. "ing" or seg == pat .. "ings"
+				or seg == pat .. last .. "ed" or seg == pat .. last .. "ing" then
+				return true
+			end
+		end
+	end
+	return false
+end
+-- fireOne(r, useEmpty):
+--   useEmpty=true  → fire 1× tanpa args
+--   useEmpty=false → replay SEMUA snapshot args di stash (ring,
+--                    terbaru duluan); stash kosong → fire tanpa args
+fireOne = function(r, useEmpty)
+	local cn = r.ClassName
+	local m
+	if cn == "RemoteEvent" or cn == "UnreliableRemoteEvent" then
+		m = "FireServer"
+	elseif cn == "RemoteFunction" then
+		m = "InvokeServer"
+	elseif cn == "BindableEvent" then
+		m = "Fire"
+	elseif cn == "BindableFunction" then
+		m = "Invoke"
+	else
+		return
+	end
+	local entry = A.argsStash[r]
+	local variants
+	if useEmpty or type(entry) ~= "table" or #entry == 0 then
+		variants = { false }
+	else
+		variants = entry
+	end
+	for v = 1, #variants do
+		local st = variants[v] or false
+		if isInvokingClass(cn) then
+			-- [EA-9] invoke budget: invoke yields (bisa hang) →
+			-- spawn agar round tidak terblokir; batasi concurrent
+			-- supaya invoke yang tidak pernah dibalas tidak menumpuk
+			-- thread tanpa batas.
+			if (A._inflight or 0) >= (A.maxInflightInvokes or 64) then
+				stats.skipped = (stats.skipped or 0) + 1
+			else
+				A._inflight = A._inflight + 1
+				task.spawn(function()
+					local ok = doFire(r, m, st)
+					A._inflight = A._inflight - 1
+					if ok then
+						stats.fires = stats.fires + 1
+						A._nilErr[r] = nil
+					else
+						stats.errors = stats.errors + 1
+						A._nilErr[r] = (A._nilErr[r] or 0) + 1
+					end
+				end)
+			end
+		else
+			local ok = doFire(r, m, st)
+			if ok then
+				stats.fires = stats.fires + 1
+				A._nilErr[r] = nil
+			else
+				stats.errors = stats.errors + 1
+				A._nilErr[r] = (A._nilErr[r] or 0) + 1
+			end
+		end
+	end
+end
+local function fireRound(forceScan)
+	stats.rounds = stats.rounds + 1
+	if forceScan or (stats.rounds % (A.autoRescanRounds or 5)) == 1 then
+		pcall(scanAll)
+	end
+	local patterns = A.excludePatterns
+	-- pass 0: prune + hitung excluded (tidak me-fire di pass ini)
+	local excl = 0
+	for i = #known, 1, -1 do
+		local r = known[i]
+		if r.Parent == nil then
+			-- keluar dari tree → anggap destroyed/reparented-nil;
+			-- getnilinstances re-scan akan menambahkannya kembali
+			-- bila masih hidup.
+			seen[r] = nil
+			table.remove(known, i)
+		elseif isExcluded(r, patterns) then
+			excl = excl + 1
+		end
+	end
+	for i = #nilKnown, 1, -1 do
+		local r = nilKnown[i]
+		if not isExplodable(r) then
+			nilSeen[r] = nil
+			table.remove(nilKnown, i)
+		elseif (A._nilErr[r] or 0) >= 3 then
+			-- [EA-5] error beruntun 3× → kemungkinan besar sudah
+			-- destroyed (Parent locked) — buang dari list nil.
+			nilSeen[r] = nil
+			A._nilErr[r] = nil
+			table.remove(nilKnown, i)
+		elseif isExcluded(r, patterns) then
+			excl = excl + 1
+		end
+	end
+	A._lastExcl = excl
+	-- pass 1 [EA-8] stashed-first: remote dengan args captured
+	-- di-replay duluan — payload valid punya peluang efek server
+	-- paling besar.
+	for i = 1, #known do
+		local r = known[i]
+		if r.Parent ~= nil and not isExcluded(r, patterns) then
+			local entry = A.argsStash[r]
+			if type(entry) == "table" and #entry > 0 then
+				fireOne(r, false)
+			end
+		end
+	end
+	-- pass 2: yang tanpa stash di-fire kosong; yang berstash
+	-- mendapat varian kosong tambahan (A.fireEmptyVariant).
+	local alsoEmpty = (A.fireEmptyVariant ~= false)
+	for i = 1, #known do
+		local r = known[i]
+		if r.Parent ~= nil and not isExcluded(r, patterns) then
+			local entry = A.argsStash[r]
+			if type(entry) == "table" and #entry > 0 then
+				if alsoEmpty then
+					fireOne(r, true)
+				end
+			else
+				fireOne(r, false)
+			end
+		end
+	end
+	-- nil-parented: replay + varian kosong (list biasanya kecil)
+	for i = 1, #nilKnown do
+		local r = nilKnown[i]
+		if not isExcluded(r, patterns) then
+			fireOne(r, false)
+			if alsoEmpty then
+				fireOne(r, true)
+			end
+		end
+	end
+end
+
+-- ================= GUI ====================================
+local oldGui = A.guiRef
+if oldGui then
+	pcall(function()
+		oldGui:Destroy()
+	end)
+	A.guiRef = nil
+end
+A.guiAlive = true
+
+local parent = nil
+do
+	if type(gethui) == "function" then
+		local okP, h = pcall(gethui)
+		if okP and h then
+			parent = h
+		end
+	end
+	if not parent then
+		local okC, cg = pcall(function()
+			return game:GetService("CoreGui")
+		end)
+		if okC and cg then
+			parent = cg
+		end
+	end
+	if not parent then
+		local okL, lp = pcall(function()
+			return game:GetService("Players").LocalPlayer
+		end)
+		if okL and lp then
+			parent = lp:WaitForChild("PlayerGui")
+		end
+	end
+end
+
+local gui = Instance.new("ScreenGui")
+gui.Name = "ExplodeAllGUI"
+gui.ResetOnSpawn = false
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.DisplayOrder = 9999
+gui.Parent = parent
+A.guiRef = gui
+
+local main = Instance.new("Frame")
+main.Name = "Main"
+main.BackgroundColor3 = Color3.fromRGB(24, 24, 28)
+main.BorderColor3 = Color3.fromRGB(40, 40, 46)
+main.Position = UDim2.new(0.5, -160, 0.5, -118)
+main.Size = UDim2.new(0, 320, 0, 236)
+main.Active = true
+main.Parent = gui
+
+local titleBar = Instance.new("Frame")
+titleBar.Name = "TitleBar"
+titleBar.BackgroundColor3 = Color3.fromRGB(32, 32, 38)
+titleBar.BorderColor3 = Color3.fromRGB(40, 40, 46)
+titleBar.Size = UDim2.new(1, 0, 0, 28)
+titleBar.Parent = main
+
+local titleLabel = Instance.new("TextLabel")
+titleLabel.Name = "Title"
+titleLabel.BackgroundTransparency = 1
+titleLabel.Position = UDim2.new(0, 8, 0, 0)
+titleLabel.Size = UDim2.new(1, -40, 1, 0)
+titleLabel.Font = Enum.Font.SourceSansBold
+titleLabel.Text = "explode (This is not explode like you thinking"
+titleLabel.TextColor3 = Color3.fromRGB(240, 240, 245)
+titleLabel.TextSize = 14
+titleLabel.TextXAlignment = Enum.TextXAlignment.Left
+titleLabel.TextTruncate = Enum.TextTruncate.AtEnd
+titleLabel.Parent = titleBar
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Name = "Close"
+closeBtn.BackgroundColor3 = Color3.fromRGB(48, 48, 56)
+closeBtn.BackgroundTransparency = 1
+closeBtn.Position = UDim2.new(1, -26, 0, 3)
+closeBtn.Size = UDim2.new(0, 22, 0, 22)
+closeBtn.Font = Enum.Font.SourceSansBold
+closeBtn.Text = "X"
+closeBtn.TextColor3 = Color3.fromRGB(220, 90, 90)
+closeBtn.TextSize = 16
+closeBtn.Parent = titleBar
+
+local explodeBtn = Instance.new("TextButton")
+explodeBtn.Name = "Explode"
+explodeBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 40)
+explodeBtn.BorderColor3 = Color3.fromRGB(120, 30, 20)
+explodeBtn.Position = UDim2.new(0, 16, 0, 40)
+explodeBtn.Size = UDim2.new(1, -32, 0, 70)
+explodeBtn.Font = Enum.Font.SourceSansBold
+explodeBtn.Text = "EXPLODE"
+explodeBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+explodeBtn.TextSize = 26
+explodeBtn.Parent = main
+
+local spamBtn = Instance.new("TextButton")
+spamBtn.Name = "SpamMode"
+spamBtn.Position = UDim2.new(0, 16, 0, 122)
+spamBtn.Size = UDim2.new(0, 138, 0, 30)
+spamBtn.Font = Enum.Font.SourceSansBold
+spamBtn.Text = "SPAM"
+spamBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+spamBtn.TextSize = 16
+spamBtn.Parent = main
+
+local manualBtn = Instance.new("TextButton")
+manualBtn.Name = "ManualMode"
+manualBtn.Position = UDim2.new(0, 166, 0, 122)
+manualBtn.Size = UDim2.new(0, 138, 0, 30)
+manualBtn.Font = Enum.Font.SourceSansBold
+manualBtn.Text = "MANUAL"
+manualBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+manualBtn.TextSize = 16
+manualBtn.Parent = main
+
+local statusLabel = Instance.new("TextLabel")
+statusLabel.Name = "Status"
+statusLabel.BackgroundColor3 = Color3.fromRGB(28, 28, 34)
+statusLabel.BorderColor3 = Color3.fromRGB(40, 40, 46)
+statusLabel.Position = UDim2.new(0, 16, 0, 160)
+statusLabel.Size = UDim2.new(1, -32, 0, 62)
+statusLabel.Font = Enum.Font.SourceSans
+statusLabel.Text = "starting..."
+statusLabel.TextColor3 = Color3.fromRGB(210, 210, 220)
+statusLabel.TextSize = 12
+statusLabel.TextXAlignment = Enum.TextXAlignment.Left
+statusLabel.TextYAlignment = Enum.TextYAlignment.Top
+statusLabel.TextWrapped = true
+statusLabel.Parent = main
+
+-- ================= mode + explode logic ===================
+local function applyModeVisual()
+	if A.mode == "spam" then
+		spamBtn.BackgroundColor3 = Color3.fromRGB(70, 110, 60)
+		spamBtn.BorderColor3 = Color3.fromRGB(90, 140, 75)
+		manualBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		manualBtn.BorderColor3 = Color3.fromRGB(40, 40, 46)
+	else
+		manualBtn.BackgroundColor3 = Color3.fromRGB(70, 110, 60)
+		manualBtn.BorderColor3 = Color3.fromRGB(90, 140, 75)
+		spamBtn.BackgroundColor3 = Color3.fromRGB(45, 45, 52)
+		spamBtn.BorderColor3 = Color3.fromRGB(40, 40, 46)
+	end
+	if A.spamming then
+		explodeBtn.Text = "EXPLODE (STOP)"
+		explodeBtn.BackgroundColor3 = Color3.fromRGB(120, 30, 30)
+	else
+		explodeBtn.Text = "EXPLODE"
+		explodeBtn.BackgroundColor3 = Color3.fromRGB(200, 60, 40)
+	end
+end
+local function startSpam()
+	A.spamming = true
+	applyModeVisual()
+	task.spawn(function()
+		while A.spamming and A.guiAlive do
+			pcall(fireRound, false)
+			-- 0 → back-to-back (yield 1 frame); negatif dibaca 0
+			local d = tonumber(A.spamDelay)
+			if type(d) ~= "number" or d < 0 then
+				d = 0
+			end
+			task.wait(d)
+		end
+		if A.spamming then
+			A.spamming = false
+			applyModeVisual()
+		end
+	end)
+end
+local function stopSpam()
+	A.spamming = false
+	applyModeVisual()
+end
+explodeBtn.MouseButton1Click:Connect(function()
+	if A.mode == "spam" then
+		if A.spamming then
+			stopSpam()
+		else
+			startSpam()
+		end
+	else
+		-- MANUAL: 1 klik = 1 round penuh (force rescan fresh);
+		-- user sendiri menentukan berapa kali klik.
+		task.spawn(function()
+			pcall(fireRound, true)
+		end)
+	end
+end)
+spamBtn.MouseButton1Click:Connect(function()
+	if A.mode ~= "spam" then
+		stopSpam() -- ganti mode = hentikan spam aktif
+		A.mode = "spam"
+		applyModeVisual()
+	end
+end)
+manualBtn.MouseButton1Click:Connect(function()
+	if A.mode ~= "manual" then
+		stopSpam()
+		A.mode = "manual"
+		applyModeVisual()
+	end
+end)
+
+-- status poll
+task.spawn(function()
+	while A.guiAlive do
+		pcall(function()
+			local stashed = 0
+			for i = 1, #known do
+				local e = A.argsStash[known[i]]
+				if type(e) == "table" and #e > 0 then
+					stashed = stashed + 1
+				end
+			end
+			statusLabel.Text = string.format(
+				"mode: %s%s   excl: %d\nremotes: %d (+%d nil)   stashed: %d\nrounds: %d   fires: %d   errors: %d\nskipped: %d   inflight: %d",
+				A.mode:upper(),
+				A.spamming and " [RUNNING]" or "",
+				A._lastExcl or 0,
+				#known, #nilKnown, stashed,
+				stats.rounds, stats.fires, stats.errors,
+				stats.skipped or 0, A._inflight or 0)
+		end)
+		task.wait(0.5)
+	end
+end)
+
+-- drag (title bar)
+do
+	local dragging, dragStart, startPos
+	titleBar.InputBegan:Connect(function(input)
+		if input.UserInputType == Enum.UserInputType.MouseButton1
+			or input.UserInputType == Enum.UserInputType.Touch then
+			dragging = true
+			dragStart = input.Position
+			startPos = main.Position
+			input.Changed:Connect(function()
+				if input.UserInputState == Enum.UserInputState.End then
+					dragging = false
+				end
+			end)
+		end
+	end)
+	titleBar.InputChanged:Connect(function(input)
+		if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+			or input.UserInputType == Enum.UserInputType.Touch) then
+			local delta = input.Position - dragStart
+			main.Position = UDim2.new(
+				startPos.X.Scale, startPos.X.Offset + delta.X,
+				startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+		end
+	end)
+end
+
+-- ================= close / cleanup ========================
+local function shutdown()
+	A.spamming = false
+	A.guiAlive = false
+	if descConn then
+		pcall(function()
+			descConn:Disconnect()
+		end)
+	end
+	-- best-effort restore hooks (pola probe-restore spy). Catatan:
+	-- bila script lain meng-hook SETELAH kita, restore menimpanya.
+	for _, h in ipairs(A.hookedBases or {}) do
+		if type(hookFunction) == "function" then
+			pcall(hookFunction, h.base, h.old)
+		end
+	end
+	A.hooked = false
+	A.hookedBases = {}
+	pcall(function()
+		gui:Destroy()
+	end)
+	A.guiRef = nil
+end
+closeBtn.MouseButton1Click:Connect(shutdown)
+
+-- ================= init ===================================
+pcall(scanAll)
+applyModeVisual()
+statusLabel.Text = string.format(
+	"mode: %s   excl: %d\nremotes: %d (+%d nil)   stashed: 0\nrounds: %d   fires: %d   errors: %d\nskipped: %d   inflight: 0",
+	A.mode:upper(), 0,
+	#known, #nilKnown,
+	stats.rounds, stats.fires, stats.errors, stats.skipped or 0)
+print(("[ExplodeAll] ready — %d remotes known (+%d nil), %d hooks, mode=%s, excl=[%s]")
+	:format(#known, #nilKnown, #(A.hookedBases or {}), A.mode,
+		table.concat(A.excludePatterns or {}, ",")))
