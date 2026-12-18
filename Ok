@@ -15,6 +15,10 @@
 	  (colon / dot / cached reference), gate safeCheckCaller supaya
 	  fire milik tool sendiri tidak di-capture ulang (no feedback
 	  loop).
+	- [EA-2b] fallback bila base hook tidak tersedia di executor:
+	  __namecall hook via hookmetamethod — menangkap semua sintaks
+	  colon (r:FireServer(...)); dot/cached-reference hanya
+	  tertangkap oleh base hook.
 	- [EA-3] enumerasi GetDescendants (+ QueryDescendants bila ada)
 	  + DescendantAdded + getNilInstancesSafe-style utk nil-parented.
 	- [EA-4] dispatch fire (pola runner spy): FireServer /
@@ -249,7 +253,9 @@ local descConn = game.DescendantAdded:Connect(function(o)
 	-- [EA-6] auto-execute integrasi: remote baru muncul saat spam
 	-- aktif → langsung di-fire, tidak menunggu round berikutnya.
 	if A.spamming and fireOne and not isExcluded(o, A.excludePatterns) then
-		task.spawn(fireOne, o, false)
+		task.spawn(function()
+			pcall(fireOne, o, false)
+		end)
 	end
 end)
 A._descConn = descConn
@@ -266,6 +272,24 @@ local hookTargets = {
 	{ class = "BindableFunction", method = "Invoke" },
 }
 A.hookedBases = A.hookedBases or {}
+-- [EA-8b] ring snapshot helper (dipakai base hook & namecall hook).
+-- Guard format stash lama (v1: satu packed table dengan key n) →
+-- reset ke entry v2 (array of packed) supaya replay tidak crash.
+local function stashArgs(self, ...)
+	local hist = A.argHistory
+	if type(hist) ~= "number" or hist < 1 then
+		hist = 1
+	end
+	local entry = A.argsStash[self]
+	if type(entry) ~= "table" or entry.n ~= nil then
+		entry = {}
+		A.argsStash[self] = entry
+	end
+	table.insert(entry, 1, table.pack(...))
+	while #entry > hist do
+		table.remove(entry)
+	end
+end
 if not A.hooked then
 	local hookedBaseSeen = {}
 	for _, h in ipairs(A.hookedBases) do
@@ -285,22 +309,7 @@ if not A.hooked then
 				-- fireable — cukup pastikan self adalah instance
 				-- explorable (aman utk shared-base executor juga).
 				if A.capture and not safeCheckCaller() and isExplodable(self) then
-					-- [EA-8] ring snapshot: simpan A.argHistory set args
-					-- terakhir (packed copy, terbaru di depan) — replay
-					-- multi-variant saat fire.
-					local hist = A.argHistory
-					if type(hist) ~= "number" or hist < 1 then
-						hist = 1
-					end
-					local entry = A.argsStash[self]
-					if type(entry) ~= "table" then
-						entry = {}
-						A.argsStash[self] = entry
-					end
-					table.insert(entry, 1, table.pack(...))
-					while #entry > hist do
-						table.remove(entry)
-					end
+					stashArgs(self, ...)
 				end
 				return old(self, ...)
 			end)
@@ -312,10 +321,42 @@ if not A.hooked then
 		end
 	end
 	A.hooked = #A.hookedBases > 0
-	if not A.hooked then
-		warn("[ExplodeAll] direct arg-capture hooks unavailable (no hookfunction " ..
-			"or base methods) — fires will use empty args.")
+end
+-- [EA-2b] fallback __namecall: bila direct base hook tidak tersedia
+-- (hookfunction gagal pada C closure instance — umum di sebagian
+-- executor), hook __namecall via hookmetamethod — menangkap SEMUA
+-- panggilan colon (r:FireServer(...)). Dot-syntax / cached
+-- reference hanya tertangkap oleh base hook (bila aktif).
+local hookmetamethod_ = hookmetamethod
+local getnamecallmethod_ = getnamecallmethod
+if not A.hooked and A.namecallInstalled ~= true
+	and type(hookmetamethod_) == "function"
+	and type(getnamecallmethod_) == "function" then
+	local captureMethods = {
+		FireServer = true, InvokeServer = true, Fire = true, Invoke = true,
+	}
+	local oldNamecall
+	local namecallHook = hookClone(function(self, ...)
+		local mm = getnamecallmethod_()
+		if A.capture and not safeCheckCaller()
+			and mm and captureMethods[mm] and isExplodable(self) then
+			stashArgs(self, ...)
+		end
+		return oldNamecall(self, ...)
+	end)
+	local okH, prev = pcall(hookmetamethod_, game, "__namecall", namecallHook)
+	if okH and type(prev) == "function" then
+		oldNamecall = prev
+		A.namecallInstalled = true
+		A.namecallOld = prev
+		A.hooked = true
+		print("[ExplodeAll] arg-capture aktif via __namecall hook " ..
+			"(direct base hook tidak tersedia di executor ini)")
 	end
+end
+if not A.hooked then
+	warn("[ExplodeAll] arg-capture hooks unavailable (hookfunction & " ..
+		"hookmetamethod tidak tersedia) — fires will use empty args.")
 end
 
 -- ================= [EA-4] fire dispatch ==================
@@ -419,6 +460,12 @@ fireOne = function(r, useEmpty)
 		return
 	end
 	local entry = A.argsStash[r]
+	if type(entry) == "table" and entry.n ~= nil then
+		-- [EA-8b] stash format lama (v1: satu packed table) → bungkus
+		-- jadi entry v2 supaya args-nya tetap ter-replay.
+		entry = { entry }
+		A.argsStash[r] = entry
+	end
 	local variants
 	if useEmpty or type(entry) ~= "table" or #entry == 0 then
 		variants = { false }
@@ -426,7 +473,10 @@ fireOne = function(r, useEmpty)
 		variants = entry
 	end
 	for v = 1, #variants do
-		local st = variants[v] or false
+		local st = variants[v]
+		if type(st) ~= "table" or st.n == nil then
+			st = false -- varian kosong
+		end
 		if isInvokingClass(cn) then
 			-- [EA-9] invoke budget: invoke yields (bisa hang) →
 			-- spawn agar round tidak terblokir; batasi concurrent
@@ -458,6 +508,14 @@ fireOne = function(r, useEmpty)
 				A._nilErr[r] = (A._nilErr[r] or 0) + 1
 			end
 		end
+	end
+end
+-- [EA-10] satu remote error tidak boleh mematikan round (bug lama:
+-- fireRound dibungkus pcall di caller → SATU error, mis. stash
+-- format lama, membatalkan SELURUH round = tool tampak mati).
+local function safeFire(r, useEmpty)
+	if not pcall(fireOne, r, useEmpty) then
+		stats.errors = stats.errors + 1
 	end
 end
 local function fireRound(forceScan)
@@ -503,9 +561,9 @@ local function fireRound(forceScan)
 		local r = known[i]
 		if r.Parent ~= nil and not isExcluded(r, patterns) then
 			local entry = A.argsStash[r]
-			if type(entry) == "table" and #entry > 0 then
-				fireOne(r, false)
-			end
+				if type(entry) == "table" and #entry > 0 then
+					safeFire(r, false)
+				end
 		end
 	end
 	-- pass 2: yang tanpa stash di-fire kosong; yang berstash
@@ -515,22 +573,22 @@ local function fireRound(forceScan)
 		local r = known[i]
 		if r.Parent ~= nil and not isExcluded(r, patterns) then
 			local entry = A.argsStash[r]
-			if type(entry) == "table" and #entry > 0 then
-				if alsoEmpty then
-					fireOne(r, true)
+				if type(entry) == "table" and #entry > 0 then
+					if alsoEmpty then
+						safeFire(r, true)
+					end
+				else
+					safeFire(r, false)
 				end
-			else
-				fireOne(r, false)
-			end
 		end
 	end
 	-- nil-parented: replay + varian kosong (list biasanya kecil)
 	for i = 1, #nilKnown do
 		local r = nilKnown[i]
 		if not isExcluded(r, patterns) then
-			fireOne(r, false)
+			safeFire(r, false)
 			if alsoEmpty then
-				fireOne(r, true)
+				safeFire(r, true)
 			end
 		end
 	end
@@ -809,6 +867,11 @@ local function shutdown()
 			pcall(hookFunction, h.base, h.old)
 		end
 	end
+	-- [EA-2b] restore __namecall hook bila fallback yang dipakai
+	if A.namecallInstalled and type(hookmetamethod_) == "function" then
+		pcall(hookmetamethod_, game, "__namecall", A.namecallOld)
+	end
+	A.namecallInstalled = false
 	A.hooked = false
 	A.hookedBases = {}
 	pcall(function()
